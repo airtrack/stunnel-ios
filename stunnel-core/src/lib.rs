@@ -6,6 +6,7 @@ pub mod udp;
 pub mod utils;
 
 use std::ffi::CStr;
+use std::io;
 use std::net::SocketAddr;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,21 +15,25 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use smoltcp::socket::tcp::{Socket as SmolTcpSocket, SocketBuffer as TcpSocketBuffer};
 use smoltcp::wire::{IpProtocol, TcpPacket, UdpPacket};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{Level, error, info};
-use tracing_subscriber;
 
 use crate::config::AppConfig;
 use crate::connection::ConnectionManager;
-use crate::engine::StunnelEngine;
+use crate::engine::{StunnelEngine, TcpFlowKey, lock_engine};
 use crate::tcp::{TcpStream, handle_tcp_direct_session, handle_tcp_proxy_session};
 use crate::udp::{
     UDP_SESSION_CHANNEL_CAP, UdpDatagram, UdpSessionKey, handle_udp_direct_session,
     handle_udp_proxy_session,
 };
 use crate::utils::is_private_v4;
+
+// Keep memory usage bounded inside the iOS Network Extension jetsam budget.
+const RUNTIME_WORKER_THREADS: usize = 2;
+const TCP_RX_BUFFER_SIZE: usize = 16 * 1024;
+const TCP_TX_BUFFER_SIZE: usize = 16 * 1024;
 
 /// The main handle for the C interface.
 struct CoreContext {
@@ -40,14 +45,19 @@ struct CoreContext {
 }
 
 impl CoreContext {
-    fn new(config: AppConfig) -> Self {
-        Self {
+    fn try_new(config: AppConfig) -> io::Result<Self> {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(RUNTIME_WORKER_THREADS)
+            .enable_all()
+            .build()?;
+
+        Ok(Self {
             engine: Arc::new(Mutex::new(StunnelEngine::new())),
-            runtime: Runtime::new().unwrap(),
+            runtime,
             config,
             conn_manager: Arc::new(ConnectionManager::new()),
             started: AtomicBool::new(false),
-        }
+        })
     }
 }
 
@@ -62,6 +72,7 @@ pub extern "C" fn stunnel_init_logging() {
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_create(config_json_ptr: *const c_char) -> *mut c_void {
     let config_json = unsafe {
         if config_json_ptr.is_null() {
@@ -88,11 +99,18 @@ pub extern "C" fn stunnel_create(config_json_ptr: *const c_char) -> *mut c_void 
         config.mode
     );
 
-    let ctx = Box::new(CoreContext::new(config));
+    let ctx = match CoreContext::try_new(config) {
+        Ok(ctx) => Box::new(ctx),
+        Err(error) => {
+            error!("Failed to build Tokio runtime: {:?}", error);
+            return std::ptr::null_mut();
+        }
+    };
     Box::into_raw(ctx) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_start(handle: *mut c_void) -> bool {
     if handle.is_null() {
         return false;
@@ -100,7 +118,7 @@ pub extern "C" fn stunnel_start(handle: *mut c_void) -> bool {
 
     let ctx = unsafe { &*(handle as *const CoreContext) };
     let poll_notify = {
-        let engine = ctx.engine.lock().unwrap();
+        let engine = lock_engine(&ctx.engine);
         if engine.device.outbound_callback.is_none() {
             error!("Cannot start stunnel-ios core without a packet callback");
             return false;
@@ -118,6 +136,7 @@ pub extern "C" fn stunnel_start(handle: *mut c_void) -> bool {
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_set_packet_callback(
     handle: *mut c_void,
     context: *mut c_void,
@@ -128,26 +147,28 @@ pub extern "C" fn stunnel_set_packet_callback(
     }
 
     let ctx = unsafe { &*(handle as *const CoreContext) };
-    let mut engine = ctx.engine.lock().unwrap();
+    let mut engine = lock_engine(&ctx.engine);
     engine.device.outbound_callback = Some(callback);
     engine.device.outbound_context = context as usize;
     info!("Rust core: Packet callback registered");
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_clear_packet_callback(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
 
     let ctx = unsafe { &*(handle as *const CoreContext) };
-    let mut engine = ctx.engine.lock().unwrap();
+    let mut engine = lock_engine(&ctx.engine);
     engine.device.outbound_callback = None;
     engine.device.outbound_context = 0;
     info!("Rust core: Packet callback cleared");
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8, len: usize) {
     if handle.is_null() || packet.is_null() {
         return;
@@ -161,7 +182,7 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
     let packet_data = unsafe { std::slice::from_raw_parts(packet, len) };
     let bytes = Bytes::copy_from_slice(packet_data);
 
-    let mut engine = ctx.engine.lock().unwrap();
+    let mut engine = lock_engine(&ctx.engine);
 
     if let Ok(ip_packet) = smoltcp::wire::Ipv4Packet::new_checked(&bytes) {
         let src_addr = ip_packet.src_addr();
@@ -169,9 +190,6 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
         let is_direct = is_private_v4(dst_addr);
 
         match ip_packet.next_header() {
-            IpProtocol::Tcp => {
-                handle_tcp_packet(ctx, &mut engine, ip_packet.payload(), dst_addr, is_direct)
-            }
             IpProtocol::Udp => {
                 handle_udp_packet(
                     ctx,
@@ -182,6 +200,20 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
                     is_direct,
                 );
                 return;
+            }
+            IpProtocol::Tcp => {
+                if !engine.can_push_inbound_packet() {
+                    error!("Dropping inbound TCP packet because the queue is full");
+                    return;
+                }
+                handle_tcp_packet(
+                    ctx,
+                    &mut engine,
+                    ip_packet.payload(),
+                    src_addr,
+                    dst_addr,
+                    is_direct,
+                );
             }
             _ => {}
         }
@@ -199,6 +231,7 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn stunnel_stop(handle: *mut c_void) {
     if handle.is_null() {
         return;
@@ -212,7 +245,7 @@ pub extern "C" fn stunnel_stop(handle: *mut c_void) {
 async fn run_poll_loop(engine: Arc<Mutex<StunnelEngine>>, poll_notify: Arc<Notify>) {
     loop {
         let delay = {
-            let mut engine = engine.lock().unwrap();
+            let mut engine = lock_engine(&engine);
             engine.poll();
             engine.poll_delay()
         };
@@ -236,6 +269,7 @@ fn handle_tcp_packet(
     ctx: &CoreContext,
     engine: &mut StunnelEngine,
     payload: &[u8],
+    src_addr: smoltcp::wire::Ipv4Address,
     dst_addr: smoltcp::wire::Ipv4Address,
     is_direct: bool,
 ) {
@@ -247,18 +281,27 @@ fn handle_tcp_packet(
         return;
     }
 
+    let src_port = tcp_packet.src_port();
     let dst_port = tcp_packet.dst_port();
-    if dst_port == 0 {
+    if src_port == 0 || dst_port == 0 {
+        return;
+    }
+
+    let flow = TcpFlowKey {
+        src: SocketAddr::new(std::net::IpAddr::V4(src_addr), src_port),
+        dst: SocketAddr::new(std::net::IpAddr::V4(dst_addr), dst_port),
+    };
+    if engine.has_active_tcp_flow(&flow) {
         return;
     }
 
     info!(
-        "Intercepted TCP SYN to {}:{} (direct: {})",
-        dst_addr, dst_port, is_direct
+        "Intercepted TCP SYN {} -> {} (direct: {})",
+        flow.src, flow.dst, is_direct
     );
 
-    let tcp_rx_buffer = TcpSocketBuffer::new(vec![0; 65536]);
-    let tcp_tx_buffer = TcpSocketBuffer::new(vec![0; 65536]);
+    let tcp_rx_buffer = TcpSocketBuffer::new(vec![0; TCP_RX_BUFFER_SIZE]);
+    let tcp_tx_buffer = TcpSocketBuffer::new(vec![0; TCP_TX_BUFFER_SIZE]);
     let mut socket = SmolTcpSocket::new(tcp_rx_buffer, tcp_tx_buffer);
     if let Err(error) = socket.listen((dst_addr, dst_port)) {
         error!(
@@ -269,7 +312,9 @@ fn handle_tcp_packet(
     }
 
     let socket_handle = engine.sockets.add(socket);
-    let mut stream = TcpStream::new(socket_handle, Arc::clone(&ctx.engine));
+    engine.register_tcp_flow(flow, socket_handle);
+
+    let mut stream = TcpStream::new(socket_handle, flow, Arc::clone(&ctx.engine));
     let config = ctx.config.clone();
     let target = format!("{}:{}", dst_addr, dst_port);
     let conn_manager = Arc::clone(&ctx.conn_manager);
@@ -535,6 +580,73 @@ mod tests {
     }
 
     #[test]
+    fn tcp_retransmitted_syn_does_not_create_duplicate_sockets() {
+        let handle = stunnel_create(valid_config_json().as_ptr());
+        assert!(!handle.is_null());
+
+        stunnel_set_packet_callback(handle, ptr::null_mut(), noop_callback);
+        assert!(stunnel_start(handle));
+
+        let syn = build_tcp_segment(
+            Ipv4Address::new(198, 18, 0, 2),
+            53000,
+            Ipv4Address::new(8, 8, 8, 8),
+            443,
+            TcpControl::Syn,
+            1000,
+            None,
+        );
+        for _ in 0..3 {
+            stunnel_process_packet(handle, syn.as_ptr(), syn.len());
+        }
+
+        unsafe {
+            let ctx = &*(handle as *const CoreContext);
+            let engine = ctx.engine.lock().unwrap();
+            assert_eq!(engine.tcp_flows.len(), 1);
+            assert_eq!(engine.sockets.iter().count(), 1);
+        }
+
+        stunnel_clear_packet_callback(handle);
+        stunnel_stop(handle);
+    }
+
+    #[test]
+    fn tcp_syn_when_inbound_queue_is_full_does_not_leak_socket() {
+        let handle = stunnel_create(valid_config_json().as_ptr());
+        assert!(!handle.is_null());
+
+        stunnel_set_packet_callback(handle, ptr::null_mut(), noop_callback);
+        unsafe {
+            let ctx = &*(handle as *const CoreContext);
+            ctx.started.store(true, Ordering::Release);
+            let mut engine = ctx.engine.lock().unwrap();
+            while engine.push_inbound_packet(Bytes::from_static(&[0])) {}
+        }
+
+        let syn = build_tcp_segment(
+            Ipv4Address::new(198, 18, 0, 2),
+            53001,
+            Ipv4Address::new(8, 8, 8, 8),
+            443,
+            TcpControl::Syn,
+            1000,
+            None,
+        );
+        stunnel_process_packet(handle, syn.as_ptr(), syn.len());
+
+        unsafe {
+            let ctx = &*(handle as *const CoreContext);
+            let engine = ctx.engine.lock().unwrap();
+            assert!(engine.tcp_flows.is_empty());
+            assert_eq!(engine.sockets.iter().count(), 0);
+        }
+
+        stunnel_clear_packet_callback(handle);
+        stunnel_stop(handle);
+    }
+
+    #[test]
     fn udp_multiplexing_handles_concurrent_clients_and_multiple_targets() {
         let handle = stunnel_create(valid_config_json().as_ptr());
         assert!(!handle.is_null());
@@ -613,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_server_reply_is_transmitted_by_poll_loop_without_new_inbound_packets() {
+    fn tcp_short_lived_response_flushes_payload_and_fin_then_reaps_socket() {
         let handle = stunnel_create(valid_config_json().as_ptr());
         assert!(!handle.is_null());
 
@@ -632,8 +744,10 @@ mod tests {
                 let addr = listener.local_addr().unwrap();
                 tokio::spawn(async move {
                     let (mut stream, _) = listener.accept().await.unwrap();
+                    // Write and immediately close without delaying, forcing TcpStream
+                    // to shutdown and drop while TX data + FIN are still in flight.
                     stream.write_all(b"hello-from-server").await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    stream.shutdown().await.unwrap();
                 });
                 addr
             })
@@ -669,9 +783,10 @@ mod tests {
         );
         stunnel_process_packet(handle, ack.as_ptr(), ack.len());
 
-        // Wait for server payload without sending any additional inbound packets.
+        // Wait for both payload and FIN without sending any additional inbound packets.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut received_payload = false;
+        let mut fin_ack_target = None;
         while Instant::now() < deadline {
             let snapshot = captured.lock().unwrap().clone();
             for raw in &snapshot {
@@ -684,16 +799,50 @@ mod tests {
                 ));
                 if tcp.payload() == b"hello-from-server" {
                     received_payload = true;
-                    break;
+                }
+                if tcp.fin() {
+                    fin_ack_target = Some(
+                        tcp.seq_number()
+                            .0
+                            .wrapping_add(tcp.payload().len() as i32)
+                            .wrapping_add(1),
+                    );
                 }
             }
-            if received_payload {
+            if received_payload && fin_ack_target.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
 
         assert!(received_payload);
+        let peer_next_seq = fin_ack_target.expect("expected server FIN");
+
+        // Client ACKs payload+FIN and closes its side -> lingering socket must be reaped.
+        let client_fin = build_tcp_segment(
+            client_ip,
+            51000,
+            server_ip,
+            server_addr.port(),
+            TcpControl::Fin,
+            1001,
+            Some(peer_next_seq),
+        );
+        stunnel_process_packet(handle, client_fin.as_ptr(), client_fin.len());
+
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let empty = unsafe {
+                let ctx = &*(handle as *const CoreContext);
+                let engine = ctx.engine.lock().unwrap();
+                engine.sockets.iter().count() == 0 && engine.tcp_flows.is_empty()
+            };
+            if empty || Instant::now() >= reap_deadline {
+                assert!(empty, "expected closing TCP socket to be reaped");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         stunnel_clear_packet_callback(handle);
         stunnel_stop(handle);

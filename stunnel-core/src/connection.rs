@@ -1,10 +1,13 @@
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 use tracing::info;
 
 use crate::config::AppConfig;
+
+const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub trait ConnectionState {
     fn in_good_condition(&mut self) -> io::Result<()>;
@@ -17,24 +20,27 @@ impl ConnectionState for s2n_quic::connection::Handle {
     }
 }
 
-impl ConnectionState for stunnel::tlstcp::client::Connector {
-    fn in_good_condition(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+struct S2nConnection {
+    _client: s2n_quic::Client,
+    handle: s2n_quic::connection::Handle,
 }
 
 /// Manages the lifecycle of outbound connections.
 pub struct ConnectionManager {
-    s2n_client: OnceCell<s2n_quic::Client>,
-    s2n_handle: TokioMutex<Option<s2n_quic::connection::Handle>>,
+    s2n_connection: TokioMutex<Option<S2nConnection>>,
     tlstcp_connector: OnceCell<stunnel::tlstcp::client::Connector>,
+}
+
+impl Default for ConnectionManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
-            s2n_client: OnceCell::new(),
-            s2n_handle: TokioMutex::new(None),
+            s2n_connection: TokioMutex::new(None),
             tlstcp_connector: OnceCell::new(),
         }
     }
@@ -43,27 +49,23 @@ impl ConnectionManager {
         &self,
         config: &AppConfig,
     ) -> io::Result<s2n_quic::connection::Handle> {
-        let mut lock = self.s2n_handle.lock().await;
+        let mut lock = self.s2n_connection.lock().await;
 
-        if let Some(mut handle) = lock.clone() {
-            if handle.in_good_condition().is_ok() {
-                return Ok(handle);
+        if let Some(existing) = lock.as_mut() {
+            if existing.handle.in_good_condition().is_ok() {
+                return Ok(existing.handle.clone());
             }
-            info!("QUIC connection broken, reconnecting...");
+            info!("QUIC connection broken, rebuilding client and reconnecting...");
+            *lock = None;
         }
 
-        let client = self
-            .s2n_client
-            .get_or_try_init(|| async {
-                let quic_config = stunnel::quic::Config {
-                    addr: "0.0.0.0:0".to_string(),
-                    cert: config.cert.clone(),
-                    priv_key: config.priv_key.clone(),
-                    loss_threshold: 10,
-                };
-                stunnel::quic::s2n_quic::client::new(&quic_config)
-            })
-            .await?;
+        let quic_config = stunnel::quic::Config {
+            addr: "0.0.0.0:0".to_string(),
+            cert: config.cert.clone(),
+            priv_key: config.priv_key.clone(),
+            loss_threshold: 10,
+        };
+        let client = stunnel::quic::s2n_quic::client::new(&quic_config)?;
 
         let addr: SocketAddr = config.server_addr.parse().map_err(|e| {
             io::Error::new(
@@ -74,15 +76,18 @@ impl ConnectionManager {
         let connect =
             s2n_quic::client::Connect::new(addr).with_server_name(config.server_name.as_str());
 
-        let mut conn = client
-            .connect(connect)
+        let mut conn = tokio::time::timeout(QUIC_CONNECT_TIMEOUT, client.connect(connect))
             .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "QUIC connect timed out"))?
             .map_err(|error| io::Error::other(format!("QUIC connect error: {:?}", error)))?;
         conn.keep_alive(true)
             .map_err(|error| io::Error::other(format!("QUIC keep-alive error: {:?}", error)))?;
 
         let handle = conn.handle();
-        *lock = Some(handle.clone());
+        *lock = Some(S2nConnection {
+            _client: client,
+            handle: handle.clone(),
+        });
         Ok(handle)
     }
 

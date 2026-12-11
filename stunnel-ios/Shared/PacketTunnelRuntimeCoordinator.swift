@@ -62,6 +62,11 @@ protocol PacketTunnelCoreManaging {
         callback: StunnelPacketCallback
     )
     func start(handle: UnsafeMutableRawPointer) -> Bool
+    func processPacket(
+        handle: UnsafeMutableRawPointer,
+        packet: UnsafePointer<UInt8>,
+        length: Int
+    )
     func clearPacketCallback(handle: UnsafeMutableRawPointer)
     func stop(handle: UnsafeMutableRawPointer)
 }
@@ -81,6 +86,14 @@ struct StunnelCoreManager: PacketTunnelCoreManaging {
 
     func start(handle: UnsafeMutableRawPointer) -> Bool {
         stunnel_start(handle)
+    }
+
+    func processPacket(
+        handle: UnsafeMutableRawPointer,
+        packet: UnsafePointer<UInt8>,
+        length: Int
+    ) {
+        stunnel_process_packet(handle, packet, length)
     }
 
     func clearPacketCallback(handle: UnsafeMutableRawPointer) {
@@ -161,5 +174,84 @@ final class PacketTunnelRuntimeCoordinator {
 
         coreManager.clearPacketCallback(handle: handle)
         coreManager.stop(handle: handle)
+    }
+}
+
+/// Synchronizes packet processing with runtime teardown so the native handle
+/// can never be passed to `stunnel_process_packet` after `stunnel_stop`.
+final class PacketTunnelSession {
+    private let lock = NSLock()
+    private let coordinator: PacketTunnelRuntimeCoordinator
+    private let coreManager: PacketTunnelCoreManaging
+    private var handle: UnsafeMutableRawPointer?
+    private var releaseContext: (() -> Void)?
+
+    init(
+        coordinator: PacketTunnelRuntimeCoordinator = PacketTunnelRuntimeCoordinator(),
+        coreManager: PacketTunnelCoreManaging = StunnelCoreManager()
+    ) {
+        self.coordinator = coordinator
+        self.coreManager = coreManager
+    }
+
+    func start(
+        packetContext: UnsafeMutableRawPointer?,
+        callback: StunnelPacketCallback,
+        releaseContext: @escaping () -> Void
+    ) throws -> VPNConfig {
+        lock.lock()
+        defer { lock.unlock() }
+
+        stopLocked()
+
+        do {
+            let runtime = try coordinator.makeRuntime(
+                packetContext: packetContext,
+                callback: callback
+            )
+            self.handle = runtime.handle
+            self.releaseContext = releaseContext
+            return runtime.config
+        } catch {
+            releaseContext()
+            throw error
+        }
+    }
+
+    @discardableResult
+    func processPacket(_ packet: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let handle else {
+            return false
+        }
+
+        packet.withUnsafeBytes { ptr in
+            if let baseAddress = ptr.baseAddress {
+                coreManager.processPacket(
+                    handle: handle,
+                    packet: baseAddress.assumingMemoryBound(to: UInt8.self),
+                    length: packet.count
+                )
+            }
+        }
+        return true
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopLocked()
+    }
+
+    private func stopLocked() {
+        let currentHandle = handle
+        handle = nil
+        let cleanup = releaseContext
+        releaseContext = nil
+
+        coordinator.stopRuntime(handle: currentHandle)
+        cleanup?()
     }
 }

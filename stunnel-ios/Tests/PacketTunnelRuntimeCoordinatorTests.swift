@@ -79,6 +79,48 @@ final class PacketTunnelRuntimeCoordinatorTests: XCTestCase {
         XCTAssertTrue(pairs.contains("192.168.0.0/255.255.0.0"))
     }
 
+    func testSessionStopPreventsConcurrentUseAfterFree() throws {
+        let loader = FakeVPNConfigLoader(config: sampleConfig())
+        let core = FakePacketTunnelCoreManager(createHandle: UnsafeMutableRawPointer(bitPattern: 0x4))
+        let coordinator = PacketTunnelRuntimeCoordinator(
+            configLoader: loader,
+            coreManager: core,
+            runtimeConfigBuilder: { _ in "{\"mode\":\"s2n-quic\"}" }
+        )
+        let session = PacketTunnelSession(coordinator: coordinator, coreManager: core)
+        var releaseCount = 0
+
+        _ = try session.start(
+            packetContext: nil,
+            callback: testPacketCallback,
+            releaseContext: { releaseCount += 1 }
+        )
+
+        let packet = Data([0x45, 0x00, 0x00, 0x14])
+        XCTAssertTrue(session.processPacket(packet))
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.session.concurrency", attributes: .concurrent)
+
+        for index in 0..<200 {
+            group.enter()
+            queue.async {
+                if index == 50 {
+                    session.stop()
+                } else {
+                    _ = session.processPacket(packet)
+                }
+                group.leave()
+            }
+        }
+        group.wait()
+
+        session.stop()
+        XCTAssertFalse(session.processPacket(packet))
+        XCTAssertFalse(core.usedHandleAfterStop)
+        XCTAssertEqual(releaseCount, 1)
+    }
+
     private func sampleConfig() -> VPNConfig {
         VPNConfig(
             mode: "s2n-quic",
@@ -99,12 +141,15 @@ private struct FakeVPNConfigLoader: VPNConfigLoading {
 }
 
 private final class FakePacketTunnelCoreManager: PacketTunnelCoreManaging {
+    private let stateLock = NSLock()
     let createHandle: UnsafeMutableRawPointer?
     let startResult: Bool
     var startCalls = 0
     var callbackRegistrations = 0
+    var processPacketCalls = 0
     var didClearCallback = false
     var didStop = false
+    var usedHandleAfterStop = false
 
     init(createHandle: UnsafeMutableRawPointer?, startResult: Bool = true) {
         self.createHandle = createHandle
@@ -120,20 +165,41 @@ private final class FakePacketTunnelCoreManager: PacketTunnelCoreManaging {
         context: UnsafeMutableRawPointer?,
         callback: StunnelPacketCallback
     ) {
+        stateLock.lock()
         callbackRegistrations += 1
+        stateLock.unlock()
     }
 
     func start(handle: UnsafeMutableRawPointer) -> Bool {
+        stateLock.lock()
         startCalls += 1
+        stateLock.unlock()
         return startResult
     }
 
+    func processPacket(
+        handle: UnsafeMutableRawPointer,
+        packet: UnsafePointer<UInt8>,
+        length: Int
+    ) {
+        stateLock.lock()
+        if didStop {
+            usedHandleAfterStop = true
+        }
+        processPacketCalls += 1
+        stateLock.unlock()
+    }
+
     func clearPacketCallback(handle: UnsafeMutableRawPointer) {
+        stateLock.lock()
         didClearCallback = true
+        stateLock.unlock()
     }
 
     func stop(handle: UnsafeMutableRawPointer) {
+        stateLock.lock()
         didStop = true
+        stateLock.unlock()
     }
 }
 

@@ -14,7 +14,7 @@ use tracing::{info, warn};
 
 use crate::config::{AppConfig, TunnelMode};
 use crate::connection::ConnectionManager;
-use crate::engine::StunnelEngine;
+use crate::engine::{StunnelEngine, lock_engine};
 
 pub const UDP_SESSION_CHANNEL_CAP: usize = 64;
 
@@ -42,7 +42,7 @@ struct UdpSessionGuard {
 
 impl Drop for UdpSessionGuard {
     fn drop(&mut self) {
-        let mut engine = self.engine.lock().unwrap();
+        let mut engine = lock_engine(&self.engine);
         let should_remove = engine
             .udp_sessions
             .get(&self.key)
@@ -123,7 +123,7 @@ fn emit_udp_reply(
         return;
     };
 
-    let engine = engine.lock().unwrap();
+    let engine = lock_engine(engine);
     engine.emit_raw_packet(&packet);
 }
 

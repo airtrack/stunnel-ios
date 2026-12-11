@@ -1,15 +1,18 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::os::raw::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Waker;
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
+use smoltcp::socket::tcp::{Socket as SmolTcpSocket, State as TcpState};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpCidr, Ipv4Address};
 use tokio::sync::{Notify, mpsc};
+use tracing::info;
 
 use crate::udp::{UdpDatagram, UdpSessionKey};
 
@@ -17,6 +20,24 @@ const TUN_ADDR: Ipv4Address = Ipv4Address::new(198, 18, 0, 1);
 const TUN_PREFIX_LEN: u8 = 24;
 const TUN_MTU: usize = 1500;
 const MAX_INBOUND_PACKETS: usize = 1024;
+const TCP_CLOSE_LINGER: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcpFlowKey {
+    pub src: SocketAddr,
+    pub dst: SocketAddr,
+}
+
+struct ClosingTcpSocket {
+    flow: TcpFlowKey,
+    deadline: StdInstant,
+}
+
+pub fn lock_engine(engine: &Mutex<StunnelEngine>) -> MutexGuard<'_, StunnelEngine> {
+    engine
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A simple buffer-backed device for smoltcp
 pub struct TunDevice {
@@ -46,11 +67,9 @@ impl Device for TunDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if let Some(packet) = self.inbound_packets.pop_front() {
-            Some((RxToken { packet }, TxToken { device: self }))
-        } else {
-            None
-        }
+        self.inbound_packets
+            .pop_front()
+            .map(|packet| (RxToken { packet }, TxToken { device: self }))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -112,8 +131,16 @@ pub struct StunnelEngine {
     pub interface: Interface,
     pub sockets: SocketSet<'static>,
     pub wakers: HashMap<SocketHandle, Waker>,
+    pub tcp_flows: HashMap<TcpFlowKey, SocketHandle>,
+    closing_tcp_sockets: HashMap<SocketHandle, ClosingTcpSocket>,
     pub udp_sessions: HashMap<UdpSessionKey, mpsc::Sender<UdpDatagram>>,
     poll_notify: Arc<Notify>,
+}
+
+impl Default for StunnelEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StunnelEngine {
@@ -139,6 +166,8 @@ impl StunnelEngine {
             interface,
             sockets: SocketSet::new(vec![]),
             wakers: HashMap::new(),
+            tcp_flows: HashMap::new(),
+            closing_tcp_sockets: HashMap::new(),
             udp_sessions: HashMap::new(),
             poll_notify: Arc::new(Notify::new()),
         }
@@ -148,6 +177,7 @@ impl StunnelEngine {
         let timestamp = Instant::now();
         self.interface
             .poll(timestamp, &mut self.device, &mut self.sockets);
+        self.reap_closing_tcp_sockets();
 
         for waker in self.wakers.values() {
             waker.wake_by_ref();
@@ -156,9 +186,24 @@ impl StunnelEngine {
     }
 
     pub fn poll_delay(&mut self) -> Option<Duration> {
-        self.interface
+        let iface_delay = self
+            .interface
             .poll_delay(Instant::now(), &self.sockets)
-            .map(|delay| Duration::from_micros(delay.total_micros()))
+            .map(|delay| Duration::from_micros(delay.total_micros()));
+
+        let now = StdInstant::now();
+        let linger_delay = self
+            .closing_tcp_sockets
+            .values()
+            .map(|closing| closing.deadline.saturating_duration_since(now))
+            .min();
+
+        match (iface_delay, linger_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub fn poll_notify(&self) -> Arc<Notify> {
@@ -183,18 +228,94 @@ impl StunnelEngine {
         self.wakers.insert(handle, waker);
     }
 
+    pub fn can_push_inbound_packet(&self) -> bool {
+        self.device.inbound_packets.len() < MAX_INBOUND_PACKETS
+    }
+
     pub fn push_inbound_packet(&mut self, packet: Bytes) -> bool {
-        if self.device.inbound_packets.len() >= MAX_INBOUND_PACKETS {
+        if !self.can_push_inbound_packet() {
             return false;
         }
 
         self.device.inbound_packets.push_back(packet);
         true
     }
+
+    pub fn has_active_tcp_flow(&mut self, flow: &TcpFlowKey) -> bool {
+        let Some(&handle) = self.tcp_flows.get(flow) else {
+            return false;
+        };
+
+        let state = self.sockets.get::<SmolTcpSocket>(handle).state();
+        if matches!(state, TcpState::Closed | TcpState::TimeWait) {
+            self.remove_tcp_socket(handle, *flow);
+            return false;
+        }
+
+        true
+    }
+
+    pub fn register_tcp_flow(&mut self, flow: TcpFlowKey, handle: SocketHandle) {
+        self.tcp_flows.insert(flow, handle);
+    }
+
+    pub fn close_tcp_socket(&mut self, handle: SocketHandle, flow: TcpFlowKey) {
+        let state = {
+            let socket = self.sockets.get_mut::<SmolTcpSocket>(handle);
+            let state = socket.state();
+            if !matches!(state, TcpState::Listen | TcpState::Closed) {
+                socket.close();
+            }
+            state
+        };
+
+        if matches!(state, TcpState::Listen | TcpState::Closed) {
+            self.remove_tcp_socket(handle, flow);
+            return;
+        }
+
+        self.closing_tcp_sockets.insert(
+            handle,
+            ClosingTcpSocket {
+                flow,
+                deadline: StdInstant::now() + TCP_CLOSE_LINGER,
+            },
+        );
+        self.notify_poll();
+    }
+
+    fn reap_closing_tcp_sockets(&mut self) {
+        let now = StdInstant::now();
+        let mut to_remove = Vec::new();
+
+        for (&handle, closing) in &self.closing_tcp_sockets {
+            let socket = self.sockets.get::<SmolTcpSocket>(handle);
+            let finished = socket.state() == TcpState::Closed
+                || (socket.state() == TcpState::TimeWait && socket.send_queue() == 0);
+            if finished || now >= closing.deadline {
+                to_remove.push((handle, closing.flow));
+            }
+        }
+
+        for (handle, flow) in to_remove {
+            self.remove_tcp_socket(handle, flow);
+        }
+    }
+
+    fn remove_tcp_socket(&mut self, handle: SocketHandle, flow: TcpFlowKey) {
+        self.closing_tcp_sockets.remove(&handle);
+        self.wakers.remove(&handle);
+        self.sockets.remove(handle);
+        if self.tcp_flows.get(&flow) == Some(&handle) {
+            self.tcp_flows.remove(&flow);
+        }
+        info!("TCP socket {:?} removed for flow {:?}", handle, flow);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::os::raw::c_void;
     use std::sync::Mutex;
 
@@ -206,7 +327,7 @@ mod tests {
         TcpSeqNumber,
     };
 
-    use super::{MAX_INBOUND_PACKETS, StunnelEngine};
+    use super::{MAX_INBOUND_PACKETS, StunnelEngine, TcpFlowKey};
 
     extern "C" fn capture_packet(context: *mut c_void, packet: *const u8, len: usize) {
         let captured = unsafe { &*(context as *const Mutex<Vec<Vec<u8>>>) };
@@ -265,6 +386,7 @@ mod tests {
             assert!(engine.push_inbound_packet(Bytes::from_static(&[1, 2, 3, 4])));
         }
 
+        assert!(!engine.can_push_inbound_packet());
         assert!(!engine.push_inbound_packet(Bytes::from_static(&[9, 9, 9, 9])));
         assert_eq!(engine.device.inbound_packets.len(), MAX_INBOUND_PACKETS);
     }
@@ -304,5 +426,29 @@ mod tests {
         assert!(tcp.syn() && tcp.ack());
         assert_eq!(tcp.src_port(), 443);
         assert_eq!(tcp.dst_port(), 50000);
+    }
+
+    #[test]
+    fn close_tcp_socket_removes_unaccepted_listen_socket_immediately() {
+        let mut engine = StunnelEngine::new();
+        let remote_ip = Ipv4Address::new(8, 8, 8, 8);
+        let flow = TcpFlowKey {
+            src: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 50000),
+            dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+        };
+        let mut socket = SmolTcpSocket::new(
+            TcpSocketBuffer::new(vec![0; 4096]),
+            TcpSocketBuffer::new(vec![0; 4096]),
+        );
+        socket.listen((remote_ip, 443)).unwrap();
+        let handle = engine.sockets.add(socket);
+        engine.register_tcp_flow(flow, handle);
+
+        assert!(engine.has_active_tcp_flow(&flow));
+        engine.close_tcp_socket(handle, flow);
+
+        assert!(!engine.has_active_tcp_flow(&flow));
+        assert!(engine.tcp_flows.is_empty());
+        assert_eq!(engine.sockets.iter().count(), 0);
     }
 }

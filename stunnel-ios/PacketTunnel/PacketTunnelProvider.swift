@@ -16,18 +16,20 @@ private final class PacketFlowBridge {
 
 class PacketTunnelProvider: NEPacketTunnelProvider {
 
-    private var rustHandle: UnsafeMutableRawPointer?
-    private var packetBridgeContext: UnsafeMutableRawPointer?
-    private let runtimeCoordinator: PacketTunnelRuntimeCoordinator
+    private let session: PacketTunnelSession
 
     override init() {
-        self.runtimeCoordinator = PacketTunnelRuntimeCoordinator()
+        self.session = PacketTunnelSession()
         super.init()
     }
 
     init(runtimeCoordinator: PacketTunnelRuntimeCoordinator) {
-        self.runtimeCoordinator = runtimeCoordinator
+        self.session = PacketTunnelSession(coordinator: runtimeCoordinator)
         super.init()
+    }
+
+    deinit {
+        session.stop()
     }
 
     override func startTunnel(options: [String : NSObject]?, completionHandler: @escaping (Error?) -> Void) {
@@ -37,23 +39,24 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         stunnel_init_logging()
         os_log(.info, "stunnel-ios: Stunnel core logging initialized")
 
-        // 2. Load configuration from App Group
+        // 2. Load configuration from App Group and start core runtime
         os_log(.info, "stunnel-ios: Loading config from App Group...")
-        let runtime: PacketTunnelRuntimeHandle
+        let bridge = PacketFlowBridge(provider: self)
+        let packetContext = Unmanaged.passRetained(bridge).toOpaque()
+        let config: VPNConfig
         do {
-            installPacketBridge()
-            runtime = try runtimeCoordinator.makeRuntime(
-                packetContext: packetBridgeContext,
-                callback: packetFlowCallback
+            config = try session.start(
+                packetContext: packetContext,
+                callback: packetFlowCallback,
+                releaseContext: {
+                    Unmanaged<PacketFlowBridge>.fromOpaque(packetContext).release()
+                }
             )
         } catch {
-            releasePacketBridge()
             os_log(.error, "stunnel-ios: CRITICAL - Failed to prepare runtime: %{public}@", error.localizedDescription)
             completionHandler(error)
             return
         }
-        let config = runtime.config
-        self.rustHandle = runtime.handle
 
         os_log(.info, "stunnel-ios: Config loaded successfully for mode: %{public}@", config.mode)
 
@@ -62,7 +65,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
             tunnelNetworkSettings = try TunnelNetworkSettingsBuilder.makeSettings(for: config)
         } catch {
-            stopCoreRuntime()
+            session.stop()
             os_log(.error, "stunnel-ios: Invalid tunnel network settings: %{public}@", error.localizedDescription)
             completionHandler(error)
             return
@@ -76,13 +79,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             if let error = error {
                 os_log(.error, "stunnel-ios: Failed to set tunnel network settings: %{public}@", error.localizedDescription)
-                self.stopCoreRuntime()
+                self.session.stop()
                 completionHandler(error)
                 return
             }
 
             os_log(.info, "stunnel-ios: Tunnel settings applied. Starting Stunnel core...")
-            // 6. Start reading packets from TUN
+            // 4. Start reading packets from TUN
             os_log(.info, "stunnel-ios: Starting packet read loop")
             self.readPackets()
 
@@ -93,47 +96,26 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         os_log(.info, "stunnel-ios: stopTunnel reason: %d", reason.rawValue)
 
-        stopCoreRuntime()
+        session.stop()
         completionHandler()
     }
 
     private func readPackets() {
-        packetFlow.readPackets { [weak self] (packets, protocols) in
-            guard let self = self, let handle = self.rustHandle else { return }
-            
+        packetFlow.readPackets { [weak self] (packets, _) in
+            guard let self = self else { return }
+
+            var stillRunning = true
             for packet in packets {
-                packet.withUnsafeBytes { ptr in
-                    if let baseAddress = ptr.baseAddress {
-                        stunnel_process_packet(handle, baseAddress.assumingMemoryBound(to: UInt8.self), packet.count)
-                    }
+                if !self.session.processPacket(packet) {
+                    stillRunning = false
+                    break
                 }
             }
-            
-            self.readPackets()
+
+            if stillRunning {
+                self.readPackets()
+            }
         }
-    }
-
-    private func installPacketBridge() {
-        releasePacketBridge()
-
-        let bridge = PacketFlowBridge(provider: self)
-        packetBridgeContext = Unmanaged.passRetained(bridge).toOpaque()
-    }
-
-    private func releasePacketBridge() {
-        guard let packetBridgeContext else {
-            return
-        }
-
-        Unmanaged<PacketFlowBridge>.fromOpaque(packetBridgeContext).release()
-        self.packetBridgeContext = nil
-    }
-
-    private func stopCoreRuntime() {
-        runtimeCoordinator.stopRuntime(handle: rustHandle)
-        rustHandle = nil
-
-        releasePacketBridge()
     }
 }
 
