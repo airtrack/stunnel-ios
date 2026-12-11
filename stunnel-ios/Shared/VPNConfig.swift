@@ -1,5 +1,93 @@
 import Darwin
 import Foundation
+import Security
+
+protocol VPNPrivateKeyStoring {
+    func save(_ privateKey: String) throws
+    func load() throws -> String?
+    func delete() throws
+}
+
+struct KeychainPrivateKeyStore: VPNPrivateKeyStoring {
+    private let service: String
+    private let account: String
+
+    init(
+        service: String = "me.airtrack.stunnel.vpn",
+        account: String = "client_private_key"
+    ) {
+        self.service = service
+        self.account = account
+    }
+
+    func save(_ privateKey: String) throws {
+        guard let data = privateKey.data(using: .utf8) else {
+            throw VPNConfigError.runtimeJSONEncodingFailed
+        }
+
+        try delete()
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw VPNConfigError.keychainError(status)
+        }
+    }
+
+    func load() throws -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw VPNConfigError.keychainError(status)
+        }
+
+        return String(data: data, encoding: .utf8)
+    }
+
+    func delete() throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw VPNConfigError.keychainError(status)
+        }
+    }
+}
+
+private struct StoredVPNConfig: Codable {
+    var mode: String
+    var serverAddr: String
+    var serverName: String
+    var cert: String
+}
+
+private struct LegacyVPNConfig: Codable {
+    var mode: String
+    var serverAddr: String
+    var serverName: String
+    var cert: String
+    var privKey: String?
+}
 
 struct VPNConfig: Codable {
     var mode: String
@@ -59,25 +147,44 @@ struct VPNConfig: Codable {
     }
 
     func save() throws {
-        try save(defaults: UserDefaults(suiteName: VPNConfig.sharedSuiteName))
+        try save(
+            defaults: UserDefaults(suiteName: VPNConfig.sharedSuiteName),
+            privateKeyStore: KeychainPrivateKeyStore()
+        )
     }
 
-    func save(defaults: UserDefaults?) throws {
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(self)
-
+    func save(
+        defaults: UserDefaults?,
+        privateKeyStore: VPNPrivateKeyStoring = KeychainPrivateKeyStore()
+    ) throws {
         guard let defaults else {
             throw VPNConfigError.sharedDefaultsUnavailable
         }
 
+        try privateKeyStore.save(privKey)
+
+        let stored = StoredVPNConfig(
+            mode: mode,
+            serverAddr: serverAddr,
+            serverName: serverName,
+            cert: cert
+        )
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(stored)
         defaults.set(data, forKey: VPNConfig.configKey)
     }
 
     static func load() throws -> VPNConfig? {
-        try load(defaults: UserDefaults(suiteName: sharedSuiteName))
+        try load(
+            defaults: UserDefaults(suiteName: sharedSuiteName),
+            privateKeyStore: KeychainPrivateKeyStore()
+        )
     }
 
-    static func load(defaults: UserDefaults?) throws -> VPNConfig? {
+    static func load(
+        defaults: UserDefaults?,
+        privateKeyStore: VPNPrivateKeyStoring = KeychainPrivateKeyStore()
+    ) throws -> VPNConfig? {
         guard let defaults else {
             throw VPNConfigError.sharedDefaultsUnavailable
         }
@@ -87,7 +194,32 @@ struct VPNConfig: Codable {
         }
 
         let decoder = JSONDecoder()
-        return try decoder.decode(VPNConfig.self, from: data)
+        let decoded = try decoder.decode(LegacyVPNConfig.self, from: data)
+
+        let resolvedKey: String
+        if let legacyKey = decoded.privKey, !legacyKey.isEmpty {
+            // Migrate legacy plaintext private key out of UserDefaults into Keychain.
+            try privateKeyStore.save(legacyKey)
+            let migrated = StoredVPNConfig(
+                mode: decoded.mode,
+                serverAddr: decoded.serverAddr,
+                serverName: decoded.serverName,
+                cert: decoded.cert
+            )
+            let strippedData = try JSONEncoder().encode(migrated)
+            defaults.set(strippedData, forKey: configKey)
+            resolvedKey = legacyKey
+        } else {
+            resolvedKey = try privateKeyStore.load() ?? ""
+        }
+
+        return VPNConfig(
+            mode: decoded.mode,
+            serverAddr: decoded.serverAddr,
+            serverName: decoded.serverName,
+            cert: decoded.cert,
+            privKey: resolvedKey
+        )
     }
 
     func makeRuntimeConfigJSON() throws -> String {
@@ -106,6 +238,7 @@ enum VPNConfigError: LocalizedError {
     case keyWriteFailed(Error)
     case runtimeJSONEncodingFailed
     case invalidServerAddress(String)
+    case keychainError(OSStatus)
 
     var errorDescription: String? {
         switch self {
@@ -121,6 +254,8 @@ enum VPNConfigError: LocalizedError {
             return "Failed to encode runtime stunnel configuration"
         case .invalidServerAddress(let address):
             return "Invalid server address '\(address)': expected IP:Port"
+        case .keychainError(let status):
+            return "Keychain operation failed with status \(status)"
         }
     }
 }
@@ -140,11 +275,13 @@ struct StunnelRuntimeConfigWriter {
         let certPath = try writeFile(
             name: Self.certFileName,
             content: config.cert,
+            restrictedPermissions: false,
             mapError: VPNConfigError.certWriteFailed
         )
         let keyPath = try writeFile(
             name: Self.keyFileName,
             content: config.privKey,
+            restrictedPermissions: true,
             mapError: VPNConfigError.keyWriteFailed
         )
 
@@ -164,9 +301,21 @@ struct StunnelRuntimeConfigWriter {
         return jsonString
     }
 
+    func cleanup() {
+        guard let containerURL else {
+            return
+        }
+
+        for name in [Self.certFileName, Self.keyFileName] {
+            let fileURL = containerURL.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
     private func writeFile(
         name: String,
         content: String,
+        restrictedPermissions: Bool,
         mapError: (Error) -> VPNConfigError
     ) throws -> String {
         guard let containerURL else {
@@ -175,7 +324,19 @@ struct StunnelRuntimeConfigWriter {
 
         let fileURL = containerURL.appendingPathComponent(name)
         do {
-            try content.write(to: fileURL, atomically: true, encoding: .utf8)
+            guard let data = content.data(using: .utf8) else {
+                throw VPNConfigError.runtimeJSONEncodingFailed
+            }
+            try data.write(
+                to: fileURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+            if restrictedPermissions {
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: fileURL.path
+                )
+            }
         } catch {
             throw mapError(error)
         }

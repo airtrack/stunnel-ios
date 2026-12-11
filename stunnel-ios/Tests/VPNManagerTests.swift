@@ -69,6 +69,39 @@ final class VPNManagerTests: XCTestCase {
         XCTAssertTrue(vpnManager.isTransitioning)
     }
 
+    func testManagerDeallocatesCleanlyWithoutNotificationRetainCycle() {
+        let store = FakeTunnelProviderStore()
+        weak var weakManager: VPNManager?
+
+        autoreleasepool {
+            let manager = VPNManager(store: store, configSaver: { _ in })
+            weakManager = manager
+            XCTAssertNotNil(weakManager)
+        }
+
+        XCTAssertNil(weakManager)
+    }
+
+    func testBackgroundStoreCallbackUpdatesPublishedStateOnMainThread() {
+        let store = AsyncFakeTunnelProviderStore()
+        let manager = FakeTunnelProviderManager()
+        manager.isEnabled = true
+        manager.connectionStatus = .connected
+        store.loadedManagers = [manager]
+
+        let vpnManager = VPNManager(store: store, configSaver: { _ in })
+        let expectation = expectation(description: "main-thread state update")
+
+        vpnManager.loadAndCreateManager { error in
+            XCTAssertNil(error)
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertTrue(vpnManager.isEnabled)
+            expectation.fulfill()
+        }
+
+        wait(for: [expectation], timeout: 2.0)
+    }
+
     private func sampleConfig() -> VPNConfig {
         VPNConfig(
             mode: "s2n-quic",
@@ -89,6 +122,20 @@ private final class FakeTunnelProviderStore: TunnelProviderManagingStore {
             completion(.failure(loadError))
         } else {
             completion(.success(loadedManagers))
+        }
+    }
+
+    func makeManager() -> TunnelProviderManaging {
+        FakeTunnelProviderManager()
+    }
+}
+
+private final class AsyncFakeTunnelProviderStore: TunnelProviderManagingStore {
+    var loadedManagers: [TunnelProviderManaging] = []
+
+    func loadManagers(completion: @escaping (Result<[TunnelProviderManaging], Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            completion(.success(self.loadedManagers))
         }
     }
 

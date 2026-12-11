@@ -9,8 +9,22 @@ private final class PacketFlowBridge {
     }
 
     func writePacket(_ packetPtr: UnsafePointer<UInt8>, length: Int) {
+        guard length > 0 else {
+            return
+        }
+
+        let family: Int32
+        switch packetPtr[0] >> 4 {
+        case 4:
+            family = AF_INET
+        case 6:
+            family = AF_INET6
+        default:
+            return
+        }
+
         let data = Data(bytes: packetPtr, count: length)
-        provider?.packetFlow.writePackets([data], withProtocols: [NSNumber(value: AF_INET)])
+        provider?.packetFlow.writePackets([data], withProtocols: [NSNumber(value: family)])
     }
 }
 

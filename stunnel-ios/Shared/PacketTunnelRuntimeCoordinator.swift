@@ -4,6 +4,8 @@ import NetworkExtension
 enum TunnelNetworkSettingsBuilder {
     static let tunnelLocalIP = "198.18.0.2"
     static let tunnelSubnetMask = "255.255.255.0"
+    static let tunnelLocalIPv6 = "fd00:198:18::2"
+    static let tunnelIPv6PrefixLength: NSNumber = 64
     static let dnsServers = ["8.8.8.8", "1.1.1.1"]
     static let mtu: NSNumber = 1500
 
@@ -31,7 +33,26 @@ enum TunnelNetworkSettingsBuilder {
         }
         ipv4Settings.excludedRoutes = excludedRoutes
 
+        let ipv6Settings = NEIPv6Settings(
+            addresses: [tunnelLocalIPv6],
+            networkPrefixLengths: [tunnelIPv6PrefixLength]
+        )
+        ipv6Settings.includedRoutes = [NEIPv6Route.default()]
+
+        var excludedIPv6Routes: [NEIPv6Route] = [
+            NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
+            NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+            NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+        ]
+        if VPNConfig.isIPv6Address(remoteIP) {
+            excludedIPv6Routes.append(
+                NEIPv6Route(destinationAddress: remoteIP, networkPrefixLength: 128)
+            )
+        }
+        ipv6Settings.excludedRoutes = excludedIPv6Routes
+
         settings.ipv4Settings = ipv4Settings
+        settings.ipv6Settings = ipv6Settings
         settings.dnsSettings = NEDNSSettings(servers: dnsServers)
         settings.mtu = mtu
         return settings
@@ -131,17 +152,22 @@ final class PacketTunnelRuntimeCoordinator {
     private let configLoader: VPNConfigLoading
     private let coreManager: PacketTunnelCoreManaging
     private let runtimeConfigBuilder: (VPNConfig) throws -> String
+    private let runtimeFileCleaner: () -> Void
 
     init(
         configLoader: VPNConfigLoading = SharedVPNConfigLoader(),
         coreManager: PacketTunnelCoreManaging = StunnelCoreManager(),
         runtimeConfigBuilder: @escaping (VPNConfig) throws -> String = { config in
             try config.makeRuntimeConfigJSON()
+        },
+        runtimeFileCleaner: @escaping () -> Void = {
+            StunnelRuntimeConfigWriter().cleanup()
         }
     ) {
         self.configLoader = configLoader
         self.coreManager = coreManager
         self.runtimeConfigBuilder = runtimeConfigBuilder
+        self.runtimeFileCleaner = runtimeFileCleaner
     }
 
     func makeRuntime(
@@ -154,6 +180,7 @@ final class PacketTunnelRuntimeCoordinator {
 
         let configJson = try runtimeConfigBuilder(config)
         guard let handle = coreManager.create(configJson: configJson) else {
+            runtimeFileCleaner()
             throw PacketTunnelRuntimeError.coreCreateFailed
         }
 
@@ -161,6 +188,7 @@ final class PacketTunnelRuntimeCoordinator {
         guard coreManager.start(handle: handle) else {
             coreManager.clearPacketCallback(handle: handle)
             coreManager.stop(handle: handle)
+            runtimeFileCleaner()
             throw PacketTunnelRuntimeError.coreStartFailed
         }
 
@@ -174,6 +202,7 @@ final class PacketTunnelRuntimeCoordinator {
 
         coreManager.clearPacketCallback(handle: handle)
         coreManager.stop(handle: handle)
+        runtimeFileCleaner()
     }
 }
 

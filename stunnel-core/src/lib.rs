@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use smoltcp::socket::tcp::{Socket as SmolTcpSocket, SocketBuffer as TcpSocketBuffer};
-use smoltcp::wire::{IpProtocol, TcpPacket, UdpPacket};
+use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -28,7 +28,7 @@ use crate::udp::{
     UDP_SESSION_CHANNEL_CAP, UdpDatagram, UdpSessionKey, handle_udp_direct_session,
     handle_udp_proxy_session,
 };
-use crate::utils::is_private_v4;
+use crate::utils::{is_private_v4, is_private_v6};
 
 // Keep memory usage bounded inside the iOS Network Extension jetsam budget.
 const RUNTIME_WORKER_THREADS: usize = 2;
@@ -184,39 +184,37 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
 
     let mut engine = lock_engine(&ctx.engine);
 
-    if let Ok(ip_packet) = smoltcp::wire::Ipv4Packet::new_checked(&bytes) {
-        let src_addr = ip_packet.src_addr();
-        let dst_addr = ip_packet.dst_addr();
-        let is_direct = is_private_v4(dst_addr);
+    let Some(parsed) = parse_ip_packet(&bytes) else {
+        return;
+    };
 
-        match ip_packet.next_header() {
-            IpProtocol::Udp => {
-                handle_udp_packet(
-                    ctx,
-                    &mut engine,
-                    ip_packet.payload(),
-                    src_addr,
-                    dst_addr,
-                    is_direct,
-                );
+    match parsed.next_header {
+        IpProtocol::Udp => {
+            handle_udp_packet(
+                ctx,
+                &mut engine,
+                parsed.payload,
+                parsed.src_addr,
+                parsed.dst_addr,
+                parsed.is_direct,
+            );
+            return;
+        }
+        IpProtocol::Tcp => {
+            if !engine.can_push_inbound_packet() {
+                error!("Dropping inbound TCP packet because the queue is full");
                 return;
             }
-            IpProtocol::Tcp => {
-                if !engine.can_push_inbound_packet() {
-                    error!("Dropping inbound TCP packet because the queue is full");
-                    return;
-                }
-                handle_tcp_packet(
-                    ctx,
-                    &mut engine,
-                    ip_packet.payload(),
-                    src_addr,
-                    dst_addr,
-                    is_direct,
-                );
-            }
-            _ => {}
+            handle_tcp_packet(
+                ctx,
+                &mut engine,
+                parsed.payload,
+                parsed.src_addr,
+                parsed.dst_addr,
+                parsed.is_direct,
+            );
         }
+        _ => {}
     }
 
     if !engine.push_inbound_packet(bytes) {
@@ -227,6 +225,51 @@ pub extern "C" fn stunnel_process_packet(handle: *mut c_void, packet: *const u8,
     engine.poll();
     if engine.poll_delay().is_some() {
         engine.notify_poll();
+    }
+}
+
+struct ParsedIpPacket<'a> {
+    src_addr: IpAddress,
+    dst_addr: IpAddress,
+    next_header: IpProtocol,
+    payload: &'a [u8],
+    is_direct: bool,
+}
+
+fn parse_ip_packet(bytes: &[u8]) -> Option<ParsedIpPacket<'_>> {
+    match bytes.first().map(|byte| byte >> 4) {
+        Some(4) => {
+            let packet = Ipv4Packet::new_checked(bytes).ok()?;
+            let src = packet.src_addr();
+            let dst = packet.dst_addr();
+            Some(ParsedIpPacket {
+                src_addr: IpAddress::Ipv4(src),
+                dst_addr: IpAddress::Ipv4(dst),
+                next_header: packet.next_header(),
+                payload: packet.payload(),
+                is_direct: is_private_v4(dst),
+            })
+        }
+        Some(6) => {
+            let packet = Ipv6Packet::new_checked(bytes).ok()?;
+            let src = packet.src_addr();
+            let dst = packet.dst_addr();
+            Some(ParsedIpPacket {
+                src_addr: IpAddress::Ipv6(src),
+                dst_addr: IpAddress::Ipv6(dst),
+                next_header: packet.next_header(),
+                payload: packet.payload(),
+                is_direct: is_private_v6(dst),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn ip_to_std(addr: IpAddress) -> std::net::IpAddr {
+    match addr {
+        IpAddress::Ipv4(v4) => std::net::IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => std::net::IpAddr::V6(v6),
     }
 }
 
@@ -269,8 +312,8 @@ fn handle_tcp_packet(
     ctx: &CoreContext,
     engine: &mut StunnelEngine,
     payload: &[u8],
-    src_addr: smoltcp::wire::Ipv4Address,
-    dst_addr: smoltcp::wire::Ipv4Address,
+    src_addr: IpAddress,
+    dst_addr: IpAddress,
     is_direct: bool,
 ) {
     let Ok(tcp_packet) = TcpPacket::new_checked(payload) else {
@@ -288,8 +331,8 @@ fn handle_tcp_packet(
     }
 
     let flow = TcpFlowKey {
-        src: SocketAddr::new(std::net::IpAddr::V4(src_addr), src_port),
-        dst: SocketAddr::new(std::net::IpAddr::V4(dst_addr), dst_port),
+        src: SocketAddr::new(ip_to_std(src_addr), src_port),
+        dst: SocketAddr::new(ip_to_std(dst_addr), dst_port),
     };
     if engine.has_active_tcp_flow(&flow) {
         return;
@@ -304,10 +347,7 @@ fn handle_tcp_packet(
     let tcp_tx_buffer = TcpSocketBuffer::new(vec![0; TCP_TX_BUFFER_SIZE]);
     let mut socket = SmolTcpSocket::new(tcp_rx_buffer, tcp_tx_buffer);
     if let Err(error) = socket.listen((dst_addr, dst_port)) {
-        error!(
-            "Failed to listen TCP socket on {}:{}: {:?}",
-            dst_addr, dst_port, error
-        );
+        error!("Failed to listen TCP socket on {}: {:?}", flow.dst, error);
         return;
     }
 
@@ -316,7 +356,7 @@ fn handle_tcp_packet(
 
     let mut stream = TcpStream::new(socket_handle, flow, Arc::clone(&ctx.engine));
     let config = ctx.config.clone();
-    let target = format!("{}:{}", dst_addr, dst_port);
+    let target = flow.dst.to_string();
     let conn_manager = Arc::clone(&ctx.conn_manager);
 
     ctx.runtime.spawn(async move {
@@ -336,8 +376,8 @@ fn handle_udp_packet(
     ctx: &CoreContext,
     engine: &mut StunnelEngine,
     payload: &[u8],
-    src_addr: smoltcp::wire::Ipv4Address,
-    dst_addr: smoltcp::wire::Ipv4Address,
+    src_addr: IpAddress,
+    dst_addr: IpAddress,
     is_direct: bool,
 ) {
     let Ok(udp_packet) = UdpPacket::new_checked(payload) else {
@@ -350,8 +390,8 @@ fn handle_udp_packet(
         return;
     }
 
-    let src_endpoint = SocketAddr::new(std::net::IpAddr::V4(src_addr), src_port);
-    let target_addr = SocketAddr::new(std::net::IpAddr::V4(dst_addr), dst_port);
+    let src_endpoint = SocketAddr::new(ip_to_std(src_addr), src_port);
+    let target_addr = SocketAddr::new(ip_to_std(dst_addr), dst_port);
     let key = UdpSessionKey {
         src: src_endpoint,
         is_direct,
@@ -425,7 +465,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, UdpSocket as TokioUdpSocket};
 
-    use crate::udp::build_ipv4_udp_packet;
+    use crate::udp::build_udp_packet;
 
     use super::{
         CoreContext, stunnel_clear_packet_callback, stunnel_create, stunnel_process_packet,
@@ -693,7 +733,7 @@ mod tests {
             (client_2, echo_addr_1, b"c2-t1".as_slice()),
             (client_1, echo_addr_2, b"c1-t2".as_slice()),
         ] {
-            let pkt = build_ipv4_udp_packet(src, dst, payload).unwrap();
+            let pkt = build_udp_packet(src, dst, payload).unwrap();
             stunnel_process_packet(handle, pkt.as_ptr(), pkt.len());
         }
 

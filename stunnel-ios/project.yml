@@ -30,6 +30,7 @@ targets:
       path: App/Info.plist
     dependencies:
       - sdk: AppIntents.framework
+      - sdk: Security.framework
       - target: PacketTunnel
         embed: true
     settings:
@@ -81,6 +82,7 @@ targets:
     dependencies:
       - target: stunnel-ios
       - sdk: NetworkExtension.framework
+      - sdk: Security.framework
     settings:
       base:
         SWIFT_VERSION: 5.0
@@ -101,6 +103,7 @@ targets:
     dependencies:
       - target: stunnel-ios
       - sdk: NetworkExtension.framework
+      - sdk: Security.framework
     settings:
       base:
         SWIFT_VERSION: 5.0

@@ -20,6 +20,7 @@ class VPNManager: ObservableObject {
     private let store: TunnelProviderManagingStore
     private var tunnelManager: TunnelProviderManaging?
     private let configSaver: (VPNConfig) throws -> Void
+    private var statusObserver: NSObjectProtocol?
 
     init(
         store: TunnelProviderManagingStore = SystemTunnelProviderStore(),
@@ -28,54 +29,68 @@ class VPNManager: ObservableObject {
         self.store = store
         self.configSaver = configSaver
         print("stunnel-ios: VPNManager init")
-        loadAndCreateManager { _ in
-            self.updateStatus()
+        loadAndCreateManager { [weak self] _ in
+            self?.updateStatus()
         }
         
-        NotificationCenter.default.addObserver(
+        statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
             queue: .main
-        ) { _ in
-            self.updateStatus()
+        ) { [weak self] _ in
+            self?.updateStatus()
+        }
+    }
+
+    deinit {
+        if let statusObserver {
+            NotificationCenter.default.removeObserver(statusObserver)
         }
     }
     
     func loadAndCreateManager(completion: @escaping (Error?) -> Void) {
-        store.loadManagers { result in
-            switch result {
-            case .failure(let error):
-                print("stunnel-ios: loadAllFromPreferences error: \(error)")
-                completion(error)
-            case .success(let managers):
-                if let existingManager = managers.first {
-                    print("stunnel-ios: Found existing VPN manager")
-                    self.tunnelManager = existingManager
-                } else {
-                    print("stunnel-ios: No existing manager found, creating new one")
-                    let newManager = self.store.makeManager()
-                    let protocolConfiguration = NETunnelProviderProtocol()
-                    protocolConfiguration.providerBundleIdentifier = "me.airtrack.stunnel.PacketTunnel"
-                    newManager.protocolConfiguration = protocolConfiguration
-                    newManager.localizedDescription = "stunnel-ios"
-                    self.tunnelManager = newManager
-                }
+        store.loadManagers { [weak self] result in
+            guard let self else { return }
 
-                self.isEnabled = self.tunnelManager?.isEnabled ?? false
-                completion(nil)
+            self.runOnMain {
+                switch result {
+                case .failure(let error):
+                    print("stunnel-ios: loadAllFromPreferences error: \(error)")
+                    completion(error)
+                case .success(let managers):
+                    if let existingManager = managers.first {
+                        print("stunnel-ios: Found existing VPN manager")
+                        self.tunnelManager = existingManager
+                    } else {
+                        print("stunnel-ios: No existing manager found, creating new one")
+                        let newManager = self.store.makeManager()
+                        let protocolConfiguration = NETunnelProviderProtocol()
+                        protocolConfiguration.providerBundleIdentifier = "me.airtrack.stunnel.PacketTunnel"
+                        newManager.protocolConfiguration = protocolConfiguration
+                        newManager.localizedDescription = "stunnel-ios"
+                        self.tunnelManager = newManager
+                    }
+
+                    self.isEnabled = self.tunnelManager?.isEnabled ?? false
+                    completion(nil)
+                }
             }
         }
     }
 
     func disconnect() {
         print("stunnel-ios: disconnect requested")
-        tunnelManager?.tunnelSession?.stopTunnel()
+        runOnMain {
+            self.tunnelManager?.tunnelSession?.stopTunnel()
+        }
     }
 
     private func updateStatus() {
-        if let status = tunnelManager?.connectionStatus {
-            print("stunnel-ios: VPN Status updated to \(status.rawValue)")
-            self.status = status
+        runOnMain {
+            if let status = self.tunnelManager?.connectionStatus {
+                print("stunnel-ios: VPN Status updated to \(status.rawValue)")
+                self.status = status
+            }
         }
     }
 
@@ -91,25 +106,31 @@ class VPNManager: ObservableObject {
 
     private func saveManagerPreferences(_ manager: TunnelProviderManaging) {
         print("stunnel-ios: Saving manager to preferences...")
-        manager.saveToPreferences { error in
-            if let error {
-                self.fail(step: "save preferences", error: error)
-                return
-            }
+        manager.saveToPreferences { [weak self] error in
+            guard let self else { return }
+            self.runOnMain {
+                if let error {
+                    self.fail(step: "save preferences", error: error)
+                    return
+                }
 
-            self.reloadManagerPreferences(manager)
+                self.reloadManagerPreferences(manager)
+            }
         }
     }
 
     private func reloadManagerPreferences(_ manager: TunnelProviderManaging) {
         print("stunnel-ios: Save successful, loading to apply...")
-        manager.loadFromPreferences { error in
-            if let error {
-                self.fail(step: "reload preferences", error: error)
-                return
-            }
+        manager.loadFromPreferences { [weak self] error in
+            guard let self else { return }
+            self.runOnMain {
+                if let error {
+                    self.fail(step: "reload preferences", error: error)
+                    return
+                }
 
-            self.startTunnelSession(manager)
+                self.startTunnelSession(manager)
+            }
         }
     }
 
@@ -141,7 +162,8 @@ class VPNManager: ObservableObject {
             return
         }
 
-        loadAndCreateManager { error in
+        loadAndCreateManager { [weak self] error in
+            guard let self else { return }
             if let error {
                 self.fail(step: "load manager", error: error)
                 return
@@ -160,8 +182,16 @@ class VPNManager: ObservableObject {
         }
     }
 
+    private func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
     private func clearError() {
-        DispatchQueue.main.async {
+        runOnMain {
             self.lastErrorMessage = nil
         }
     }
@@ -173,7 +203,7 @@ class VPNManager: ObservableObject {
 
     private func fail(step: String, message: String) {
         print("stunnel-ios: \(step) failed: \(message)")
-        DispatchQueue.main.async {
+        runOnMain {
             self.lastErrorMessage = "Failed to \(step): \(message)"
             self.status = .disconnected
         }

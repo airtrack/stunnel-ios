@@ -9,13 +9,21 @@ final class VPNConfigTests: XCTestCase {
         try? FileManager.default.removeItem(at: makeTempDirectory())
     }
 
-    func testSaveAndLoadRoundTripsConfiguration() throws {
+    func testSaveAndLoadRoundTripsConfigurationWithoutPersistingKeyInDefaults() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let keyStore = FakePrivateKeyStore()
         let config = sampleConfig()
 
-        try config.save(defaults: defaults)
-        let loaded = try XCTUnwrap(VPNConfig.load(defaults: defaults))
+        try config.save(defaults: defaults, privateKeyStore: keyStore)
 
+        let rawData = try XCTUnwrap(defaults.data(forKey: VPNConfig.configKey))
+        let rawJSON = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+        )
+        XCTAssertNil(rawJSON["privKey"])
+        XCTAssertEqual(keyStore.storedKey, config.privKey)
+
+        let loaded = try XCTUnwrap(VPNConfig.load(defaults: defaults, privateKeyStore: keyStore))
         XCTAssertEqual(loaded.mode, config.mode)
         XCTAssertEqual(loaded.serverAddr, config.serverAddr)
         XCTAssertEqual(loaded.serverName, config.serverName)
@@ -23,12 +31,31 @@ final class VPNConfigTests: XCTestCase {
         XCTAssertEqual(loaded.privKey, config.privKey)
     }
 
-    func testRuntimeConfigWritesCertificateFilesAndReturnsTheirPaths() throws {
+    func testLoadMigratesLegacyPrivateKeyFromDefaultsToKeychain() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let keyStore = FakePrivateKeyStore()
+        let legacyConfig = sampleConfig()
+        defaults.set(try JSONEncoder().encode(legacyConfig), forKey: VPNConfig.configKey)
+
+        let loaded = try XCTUnwrap(VPNConfig.load(defaults: defaults, privateKeyStore: keyStore))
+
+        XCTAssertEqual(loaded.privKey, legacyConfig.privKey)
+        XCTAssertEqual(keyStore.storedKey, legacyConfig.privKey)
+
+        let scrubbedData = try XCTUnwrap(defaults.data(forKey: VPNConfig.configKey))
+        let scrubbedJSON = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: scrubbedData) as? [String: Any]
+        )
+        XCTAssertNil(scrubbedJSON["privKey"])
+    }
+
+    func testRuntimeConfigWritesCertificateFilesWithRestrictedKeyPermissionsAndCleansUp() throws {
         let config = sampleConfig()
         let directory = makeTempDirectory()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        let json = try config.makeRuntimeConfigJSON(containerURL: directory)
+        let writer = StunnelRuntimeConfigWriter(containerURL: directory)
+        let json = try writer.write(config: config)
         let payload = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String]
         )
@@ -41,6 +68,14 @@ final class VPNConfigTests: XCTestCase {
         XCTAssertEqual(payload["mode"], config.mode)
         XCTAssertEqual(payload["server_addr"], config.serverAddr)
         XCTAssertEqual(payload["server_name"], config.serverName)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: keyPath)
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(permissions, 0o600)
+
+        writer.cleanup()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: certPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keyPath))
     }
 
     func testRuntimeConfigFailsWithoutContainerDirectory() {
@@ -90,5 +125,21 @@ final class VPNConfigTests: XCTestCase {
             "stunnel-ios-tests",
             isDirectory: true
         )
+    }
+}
+
+private final class FakePrivateKeyStore: VPNPrivateKeyStoring {
+    var storedKey: String?
+
+    func save(_ privateKey: String) throws {
+        storedKey = privateKey
+    }
+
+    func load() throws -> String? {
+        storedKey
+    }
+
+    func delete() throws {
+        storedKey = nil
     }
 }

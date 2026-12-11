@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr};
+use smoltcp::wire::{
+    IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr,
+};
 use stunnel::tunnel::{AsyncReadDatagramExt, AsyncWriteDatagramExt, Tunnel};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
@@ -68,45 +70,81 @@ impl UdpSessionGuard {
     }
 }
 
-pub fn build_ipv4_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
-    let (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) = (src, dst) else {
-        return None;
-    };
+pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    match (src, dst) {
+        (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) => {
+            let udp_repr = UdpRepr {
+                src_port: src_v4.port(),
+                dst_port: dst_v4.port(),
+            };
+            let udp_len = udp_repr.header_len().checked_add(payload.len())?;
+            let ipv4_repr = Ipv4Repr {
+                src_addr: *src_v4.ip(),
+                dst_addr: *dst_v4.ip(),
+                next_header: IpProtocol::Udp,
+                payload_len: udp_len,
+                hop_limit: DEFAULT_IP_HOP_LIMIT,
+            };
 
-    let udp_repr = UdpRepr {
-        src_port: src_v4.port(),
-        dst_port: dst_v4.port(),
-    };
-    let udp_len = udp_repr.header_len().checked_add(payload.len())?;
-    let ipv4_repr = Ipv4Repr {
-        src_addr: *src_v4.ip(),
-        dst_addr: *dst_v4.ip(),
-        next_header: IpProtocol::Udp,
-        payload_len: udp_len,
-        hop_limit: DEFAULT_IP_HOP_LIMIT,
-    };
+            let total_len = ipv4_repr.buffer_len().checked_add(udp_len)?;
+            if total_len > u16::MAX as usize {
+                return None;
+            }
 
-    let total_len = ipv4_repr.buffer_len().checked_add(udp_len)?;
-    if total_len > u16::MAX as usize {
-        return None;
+            let checksum_caps = ChecksumCapabilities::default();
+            let mut buffer = vec![0u8; total_len];
+            let mut ip_packet = Ipv4Packet::new_unchecked(&mut buffer);
+            ipv4_repr.emit(&mut ip_packet, &checksum_caps);
+
+            let mut udp_packet = UdpPacket::new_unchecked(ip_packet.payload_mut());
+            udp_repr.emit(
+                &mut udp_packet,
+                &IpAddress::Ipv4(ipv4_repr.src_addr),
+                &IpAddress::Ipv4(ipv4_repr.dst_addr),
+                payload.len(),
+                |buf| buf.copy_from_slice(payload),
+                &checksum_caps,
+            );
+
+            Some(buffer)
+        }
+        (SocketAddr::V6(src_v6), SocketAddr::V6(dst_v6)) => {
+            let udp_repr = UdpRepr {
+                src_port: src_v6.port(),
+                dst_port: dst_v6.port(),
+            };
+            let udp_len = udp_repr.header_len().checked_add(payload.len())?;
+            if udp_len > u16::MAX as usize {
+                return None;
+            }
+            let ipv6_repr = Ipv6Repr {
+                src_addr: *src_v6.ip(),
+                dst_addr: *dst_v6.ip(),
+                next_header: IpProtocol::Udp,
+                payload_len: udp_len,
+                hop_limit: DEFAULT_IP_HOP_LIMIT,
+            };
+
+            let total_len = ipv6_repr.buffer_len().checked_add(udp_len)?;
+            let checksum_caps = ChecksumCapabilities::default();
+            let mut buffer = vec![0u8; total_len];
+            let mut ip_packet = Ipv6Packet::new_unchecked(&mut buffer);
+            ipv6_repr.emit(&mut ip_packet);
+
+            let mut udp_packet = UdpPacket::new_unchecked(ip_packet.payload_mut());
+            udp_repr.emit(
+                &mut udp_packet,
+                &IpAddress::Ipv6(ipv6_repr.src_addr),
+                &IpAddress::Ipv6(ipv6_repr.dst_addr),
+                payload.len(),
+                |buf| buf.copy_from_slice(payload),
+                &checksum_caps,
+            );
+
+            Some(buffer)
+        }
+        _ => None,
     }
-
-    let checksum_caps = ChecksumCapabilities::default();
-    let mut buffer = vec![0u8; total_len];
-    let mut ip_packet = Ipv4Packet::new_unchecked(&mut buffer);
-    ipv4_repr.emit(&mut ip_packet, &checksum_caps);
-
-    let mut udp_packet = UdpPacket::new_unchecked(ip_packet.payload_mut());
-    udp_repr.emit(
-        &mut udp_packet,
-        &IpAddress::Ipv4(ipv4_repr.src_addr),
-        &IpAddress::Ipv4(ipv4_repr.dst_addr),
-        payload.len(),
-        |buf| buf.copy_from_slice(payload),
-        &checksum_caps,
-    );
-
-    Some(buffer)
 }
 
 fn emit_udp_reply(
@@ -115,9 +153,9 @@ fn emit_udp_reply(
     client_dst: SocketAddr,
     payload: &[u8],
 ) {
-    let Some(packet) = build_ipv4_udp_packet(remote_src, client_dst, payload) else {
+    let Some(packet) = build_udp_packet(remote_src, client_dst, payload) else {
         warn!(
-            "Skipping non-IPv4 or oversized UDP reply from {} to {}",
+            "Skipping mismatched-family or oversized UDP reply from {} to {}",
             remote_src, client_dst
         );
         return;
@@ -134,7 +172,12 @@ pub async fn handle_udp_direct_session(
     mut rx: mpsc::Receiver<UdpDatagram>,
 ) -> io::Result<()> {
     let _guard = UdpSessionGuard::new(key, sender, Arc::clone(&engine));
-    let outbound = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let bind_addr = if key.src.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let outbound = tokio::net::UdpSocket::bind(bind_addr).await?;
     let last_activity = Arc::new(TokioMutex::new(TokioInstant::now()));
 
     let last_activity_s = Arc::clone(&last_activity);
@@ -245,19 +288,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket};
 
-    use super::build_ipv4_udp_packet;
+    use super::build_udp_packet;
 
     #[test]
-    fn build_ipv4_udp_packet_sets_addresses_and_valid_checksums() {
+    fn build_udp_packet_sets_ipv4_addresses_and_valid_checksums() {
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
         let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 54321);
         let payload = b"dns-response";
 
-        let raw = build_ipv4_udp_packet(remote, client, payload).unwrap();
+        let raw = build_udp_packet(remote, client, payload).unwrap();
         let ip = Ipv4Packet::new_checked(&raw).unwrap();
 
         assert!(ip.verify_checksum());
@@ -272,6 +315,41 @@ mod tests {
         assert!(udp.verify_checksum(
             &IpAddress::Ipv4(ip.src_addr()),
             &IpAddress::Ipv4(ip.dst_addr())
+        ));
+        assert_eq!(udp.src_port(), 53);
+        assert_eq!(udp.dst_port(), 54321);
+        assert_eq!(udp.payload(), payload);
+    }
+
+    #[test]
+    fn build_udp_packet_sets_ipv6_addresses_and_valid_checksum() {
+        let remote = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+            53,
+        );
+        let client = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 2)),
+            54321,
+        );
+        let payload = b"dns-v6-response";
+
+        let raw = build_udp_packet(remote, client, payload).unwrap();
+        let ip = Ipv6Packet::new_checked(&raw).unwrap();
+
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        assert_eq!(
+            ip.src_addr(),
+            smoltcp::wire::Ipv6Address::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)
+        );
+        assert_eq!(
+            ip.dst_addr(),
+            smoltcp::wire::Ipv6Address::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 2)
+        );
+
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert!(udp.verify_checksum(
+            &IpAddress::Ipv6(ip.src_addr()),
+            &IpAddress::Ipv6(ip.dst_addr())
         ));
         assert_eq!(udp.src_port(), 53);
         assert_eq!(udp.dst_port(), 54321);

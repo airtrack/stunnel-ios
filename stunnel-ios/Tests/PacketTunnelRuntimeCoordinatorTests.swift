@@ -77,6 +77,46 @@ final class PacketTunnelRuntimeCoordinatorTests: XCTestCase {
         XCTAssertTrue(pairs.contains("169.254.0.0/255.255.0.0"))
         XCTAssertTrue(pairs.contains("172.16.0.0/255.240.0.0"))
         XCTAssertTrue(pairs.contains("192.168.0.0/255.255.0.0"))
+
+        XCTAssertEqual(settings.ipv6Settings?.addresses, ["fd00:198:18::2"])
+        XCTAssertEqual(settings.ipv6Settings?.networkPrefixLengths, [64])
+        let excludedV6 = (settings.ipv6Settings?.excludedRoutes ?? []).map {
+            "\($0.destinationAddress)/\($0.destinationNetworkPrefixLength)"
+        }
+        XCTAssertTrue(excludedV6.contains("::1/128"))
+        XCTAssertTrue(excludedV6.contains("fc00::/7"))
+        XCTAssertTrue(excludedV6.contains("fe80::/10"))
+    }
+
+    func testTunnelNetworkSettingsExcludesIPv6ServerRoute() throws {
+        var config = sampleConfig()
+        config.serverAddr = "[2001:db8::1]:443"
+
+        let settings = try TunnelNetworkSettingsBuilder.makeSettings(for: config)
+
+        XCTAssertEqual(settings.tunnelRemoteAddress, "2001:db8::1")
+        let excludedV6 = (settings.ipv6Settings?.excludedRoutes ?? []).map {
+            "\($0.destinationAddress)/\($0.destinationNetworkPrefixLength)"
+        }
+        XCTAssertTrue(excludedV6.contains("2001:db8::1/128"))
+    }
+
+    func testStopRuntimeCleansUpTemporaryKeyFiles() throws {
+        let loader = FakeVPNConfigLoader(config: sampleConfig())
+        let core = FakePacketTunnelCoreManager(createHandle: UnsafeMutableRawPointer(bitPattern: 0x5))
+        var cleanCount = 0
+        let coordinator = PacketTunnelRuntimeCoordinator(
+            configLoader: loader,
+            coreManager: core,
+            runtimeConfigBuilder: { _ in "{\"mode\":\"s2n-quic\"}" },
+            runtimeFileCleaner: { cleanCount += 1 }
+        )
+
+        let runtime = try coordinator.makeRuntime(packetContext: nil, callback: testPacketCallback)
+        XCTAssertEqual(cleanCount, 0)
+
+        coordinator.stopRuntime(handle: runtime.handle)
+        XCTAssertEqual(cleanCount, 1)
     }
 
     func testSessionStopPreventsConcurrentUseAfterFree() throws {

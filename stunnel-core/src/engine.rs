@@ -10,7 +10,7 @@ use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp::{Socket as SmolTcpSocket, State as TcpState};
 use smoltcp::time::Instant;
-use smoltcp::wire::{IpCidr, Ipv4Address};
+use smoltcp::wire::{IpCidr, Ipv4Address, Ipv6Address};
 use tokio::sync::{Notify, mpsc};
 use tracing::info;
 
@@ -18,6 +18,8 @@ use crate::udp::{UdpDatagram, UdpSessionKey};
 
 const TUN_ADDR: Ipv4Address = Ipv4Address::new(198, 18, 0, 1);
 const TUN_PREFIX_LEN: u8 = 24;
+const TUN_ADDR_V6: Ipv6Address = Ipv6Address::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1);
+const TUN_PREFIX_LEN_V6: u8 = 64;
 const TUN_MTU: usize = 1500;
 const MAX_INBOUND_PACKETS: usize = 1024;
 const TCP_CLOSE_LINGER: Duration = Duration::from_secs(5);
@@ -85,6 +87,7 @@ impl Device for TunDevice {
         checksum.tcp = Checksum::Tx;
         checksum.udp = Checksum::Tx;
         checksum.icmpv4 = Checksum::Tx;
+        checksum.icmpv6 = Checksum::Tx;
         caps.checksum = checksum;
         caps
     }
@@ -154,11 +157,18 @@ impl StunnelEngine {
             addrs
                 .push(IpCidr::new(TUN_ADDR.into(), TUN_PREFIX_LEN))
                 .unwrap();
+            addrs
+                .push(IpCidr::new(TUN_ADDR_V6.into(), TUN_PREFIX_LEN_V6))
+                .unwrap();
         });
 
         interface
             .routes_mut()
             .add_default_ipv4_route(TUN_ADDR)
+            .unwrap();
+        interface
+            .routes_mut()
+            .add_default_ipv6_route(TUN_ADDR_V6)
             .unwrap();
 
         Self {
@@ -450,5 +460,76 @@ mod tests {
         assert!(!engine.has_active_tcp_flow(&flow));
         assert!(engine.tcp_flows.is_empty());
         assert_eq!(engine.sockets.iter().count(), 0);
+    }
+
+    #[test]
+    fn any_ip_and_tx_checksums_emit_valid_ipv6_syn_ack_for_external_destination() {
+        use smoltcp::wire::{Ipv6Address, Ipv6Packet, Ipv6Repr};
+
+        let mut engine = StunnelEngine::new();
+        let captured = Mutex::new(Vec::<Vec<u8>>::new());
+        engine.device.outbound_callback = Some(capture_packet);
+        engine.device.outbound_context = (&captured as *const Mutex<Vec<Vec<u8>>>) as usize;
+
+        let client_ip = Ipv6Address::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 2);
+        let remote_ip = Ipv6Address::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let mut socket = SmolTcpSocket::new(
+            TcpSocketBuffer::new(vec![0; 4096]),
+            TcpSocketBuffer::new(vec![0; 4096]),
+        );
+        socket.listen((remote_ip, 443)).unwrap();
+        engine.sockets.add(socket);
+
+        let tcp_repr = TcpRepr {
+            src_port: 54000,
+            dst_port: 443,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(200),
+            ack_number: None,
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: Some(1440),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ipv6_repr = Ipv6Repr {
+            src_addr: client_ip,
+            dst_addr: remote_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let checksum_caps = ChecksumCapabilities::default();
+        let mut buffer = vec![0u8; ipv6_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut ip_packet = Ipv6Packet::new_unchecked(&mut buffer);
+        ipv6_repr.emit(&mut ip_packet);
+        let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
+        tcp_repr.emit(
+            &mut tcp_packet,
+            &IpAddress::Ipv6(client_ip),
+            &IpAddress::Ipv6(remote_ip),
+            &checksum_caps,
+        );
+
+        assert!(engine.push_inbound_packet(Bytes::from(buffer)));
+        engine.poll();
+
+        let packets = captured.lock().unwrap();
+        assert_eq!(packets.len(), 1);
+
+        let ip = Ipv6Packet::new_checked(&packets[0]).unwrap();
+        assert_eq!(ip.src_addr(), remote_ip);
+        assert_eq!(ip.dst_addr(), client_ip);
+
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.verify_checksum(
+            &IpAddress::Ipv6(ip.src_addr()),
+            &IpAddress::Ipv6(ip.dst_addr())
+        ));
+        assert!(tcp.syn() && tcp.ack());
+        assert_eq!(tcp.src_port(), 443);
+        assert_eq!(tcp.dst_port(), 54000);
     }
 }

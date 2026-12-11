@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import stunnel_ios
 
@@ -14,6 +15,10 @@ final class VPNConfigErrorTests: XCTestCase {
         XCTAssertEqual(
             VPNConfigError.runtimeJSONEncodingFailed.errorDescription,
             "Failed to encode runtime stunnel configuration"
+        )
+        XCTAssertEqual(
+            VPNConfigError.keychainError(errSecAuthFailed).errorDescription,
+            "Keychain operation failed with status \(errSecAuthFailed)"
         )
     }
 }
