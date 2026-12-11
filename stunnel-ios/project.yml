@@ -65,7 +65,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: me.airtrack.stunnel.PacketTunnel
         ENABLE_APP_INTENTS_METADATA_GENERATION: NO
         SWIFT_OBJC_BRIDGING_HEADER: Shared/StunnelBridge.h
-        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios-sim/$(CONFIGURATION:lower)"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios-sim/$(CONFIGURATION:lower)"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios/$(CONFIGURATION:lower)"
         OTHER_LDFLAGS: "$(inherited) -lstunnel_core -lresolv"
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 
@@ -79,9 +80,11 @@ targets:
           - PacketTunnelRuntimeCoordinatorTests.swift
     dependencies:
       - target: stunnel-ios
+      - sdk: NetworkExtension.framework
     settings:
       base:
         SWIFT_VERSION: 5.0
+        GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: me.airtrack.stunnel.tests
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/stunnel-ios.app/stunnel-ios"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -97,13 +100,16 @@ targets:
       - path: Shared/VPNConfig.swift
     dependencies:
       - target: stunnel-ios
+      - sdk: NetworkExtension.framework
     settings:
       base:
         SWIFT_VERSION: 5.0
+        GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: me.airtrack.stunnel.packettunnel-tests
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/stunnel-ios.app/stunnel-ios"
         BUNDLE_LOADER: "$(TEST_HOST)"
         SWIFT_OBJC_BRIDGING_HEADER: Shared/StunnelBridge.h
-        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios-sim/$(CONFIGURATION:lower)"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios-sim/$(CONFIGURATION:lower)"
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(inherited) $(SRCROOT)/../stunnel-core/target/aarch64-apple-ios/$(CONFIGURATION:lower)"
         OTHER_LDFLAGS: "$(inherited) -lstunnel_core -lresolv"
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64

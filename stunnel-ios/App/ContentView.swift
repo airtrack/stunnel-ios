@@ -57,16 +57,16 @@ struct ContentView: View {
                 
                 Section {
                     Button(action: toggleVPN) {
-                        if vpnManager.status == .connecting || vpnManager.status == .reasserting {
+                        if vpnManager.isTransitioning {
                             ProgressView()
                                 .progressViewStyle(CircularProgressViewStyle())
                         } else {
-                            Text(vpnManager.status == .disconnected ? "Connect" : "Disconnect")
+                            Text(vpnManager.canConnect ? "Connect" : "Disconnect")
                                 .frame(maxWidth: .infinity)
-                                .foregroundColor(vpnManager.status == .disconnected ? .blue : .red)
+                                .foregroundColor(vpnManager.canConnect ? .blue : .red)
                         }
                     }
-                    .disabled(vpnManager.status == .connecting || vpnManager.status == .reasserting)
+                    .disabled(vpnManager.isTransitioning)
                 }
             }
             .navigationTitle("stunnel-ios")
@@ -95,8 +95,10 @@ struct ContentView: View {
     }
     
     private func toggleVPN() {
-        if vpnManager.status == .disconnected {
-            if serverAddr.isEmpty || serverName.isEmpty || cert.isEmpty || privKey.isEmpty {
+        if vpnManager.canConnect {
+            let trimmedAddr = serverAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedName = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedAddr.isEmpty || trimmedName.isEmpty || cert.isEmpty || privKey.isEmpty {
                 errorMessage = "Please fill in all configuration fields"
                 showError = true
                 return
@@ -104,11 +106,18 @@ struct ContentView: View {
             
             let config = VPNConfig(
                 mode: mode,
-                serverAddr: serverAddr,
-                serverName: serverName,
+                serverAddr: trimmedAddr,
+                serverName: trimmedName,
                 cert: cert,
                 privKey: privKey
             )
+            do {
+                _ = try config.parsedServerIP()
+            } catch {
+                errorMessage = error.localizedDescription
+                showError = true
+                return
+            }
             vpnManager.setupAndConnect(config: config)
         } else {
             vpnManager.disconnect()

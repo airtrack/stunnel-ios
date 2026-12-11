@@ -1,138 +1,159 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use smoltcp::iface::SocketHandle;
-use smoltcp::socket::udp::Socket as SmolUdpSocket;
+use bytes::Bytes;
+use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr};
 use stunnel::tunnel::{AsyncReadDatagramExt, AsyncWriteDatagramExt, Tunnel};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::time::Instant as TokioInstant;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{AppConfig, TunnelMode};
 use crate::connection::ConnectionManager;
 use crate::engine::StunnelEngine;
 
+pub const UDP_SESSION_CHANNEL_CAP: usize = 64;
+
 const UDP_BUFFER_SIZE: usize = 2048;
 const UDP_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_IP_HOP_LIMIT: u8 = 64;
 
-pub struct UdpSocket {
-    handle: SocketHandle,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UdpSessionKey {
+    pub src: SocketAddr,
+    pub is_direct: bool,
+}
+
+pub struct UdpDatagram {
+    pub target: SocketAddr,
+    pub payload: Bytes,
+}
+
+struct UdpSessionGuard {
+    key: UdpSessionKey,
+    sender: mpsc::Sender<UdpDatagram>,
     engine: Arc<Mutex<StunnelEngine>>,
 }
 
-impl Drop for UdpSocket {
+impl Drop for UdpSessionGuard {
     fn drop(&mut self) {
         let mut engine = self.engine.lock().unwrap();
-        engine.sockets.remove(self.handle);
-        engine.udp_sessions.retain(|_, v| *v != self.handle);
-        info!("UdpSocket dropped, handle {:?} removed", self.handle);
-    }
-}
-
-impl UdpSocket {
-    pub fn new(handle: SocketHandle, engine: Arc<Mutex<StunnelEngine>>) -> Self {
-        Self { handle, engine }
-    }
-
-    pub fn poll_recv_from(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<(usize, SocketAddr)>> {
-        let mut engine = self.engine.lock().unwrap();
-        let socket = engine.sockets.get_mut::<SmolUdpSocket>(self.handle);
-
-        match socket.recv() {
-            Ok((data, metadata)) => {
-                let n = std::cmp::min(data.len(), buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-                Poll::Ready(Ok((n, endpoint_to_socket_addr(metadata.endpoint))))
-            }
-            Err(smoltcp::socket::udp::RecvError::Exhausted) => {
-                engine.register_waker(self.handle, cx.waker().clone());
-                Poll::Pending
-            }
-            Err(error) => Poll::Ready(Err(io::Error::other(error))),
-        }
-    }
-
-    pub fn poll_send_to(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        target: SocketAddr,
-    ) -> Poll<io::Result<usize>> {
-        let mut engine = self.engine.lock().unwrap();
-        let socket = engine.sockets.get_mut::<SmolUdpSocket>(self.handle);
-        let endpoint = socket_addr_to_endpoint(target);
-
-        match socket.send_slice(buf, endpoint) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(smoltcp::socket::udp::SendError::BufferFull) => {
-                engine.register_waker(self.handle, cx.waker().clone());
-                Poll::Pending
-            }
-            Err(error) => Poll::Ready(Err(io::Error::other(error))),
+        let should_remove = engine
+            .udp_sessions
+            .get(&self.key)
+            .is_some_and(|current| current.same_channel(&self.sender));
+        if should_remove {
+            engine.udp_sessions.remove(&self.key);
+            info!("UDP session {:?} removed", self.key);
         }
     }
 }
 
-fn endpoint_to_socket_addr(endpoint: smoltcp::wire::IpEndpoint) -> SocketAddr {
-    let ip = match endpoint.addr {
-        smoltcp::wire::IpAddress::Ipv4(v4) => std::net::IpAddr::V4(v4.into()),
-        smoltcp::wire::IpAddress::Ipv6(v6) => std::net::IpAddr::V6(v6.into()),
+impl UdpSessionGuard {
+    fn new(
+        key: UdpSessionKey,
+        sender: mpsc::Sender<UdpDatagram>,
+        engine: Arc<Mutex<StunnelEngine>>,
+    ) -> Self {
+        Self {
+            key,
+            sender,
+            engine,
+        }
+    }
+}
+
+pub fn build_ipv4_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) = (src, dst) else {
+        return None;
     };
 
-    SocketAddr::new(ip, endpoint.port)
+    let udp_repr = UdpRepr {
+        src_port: src_v4.port(),
+        dst_port: dst_v4.port(),
+    };
+    let udp_len = udp_repr.header_len().checked_add(payload.len())?;
+    let ipv4_repr = Ipv4Repr {
+        src_addr: *src_v4.ip(),
+        dst_addr: *dst_v4.ip(),
+        next_header: IpProtocol::Udp,
+        payload_len: udp_len,
+        hop_limit: DEFAULT_IP_HOP_LIMIT,
+    };
+
+    let total_len = ipv4_repr.buffer_len().checked_add(udp_len)?;
+    if total_len > u16::MAX as usize {
+        return None;
+    }
+
+    let checksum_caps = ChecksumCapabilities::default();
+    let mut buffer = vec![0u8; total_len];
+    let mut ip_packet = Ipv4Packet::new_unchecked(&mut buffer);
+    ipv4_repr.emit(&mut ip_packet, &checksum_caps);
+
+    let mut udp_packet = UdpPacket::new_unchecked(ip_packet.payload_mut());
+    udp_repr.emit(
+        &mut udp_packet,
+        &IpAddress::Ipv4(ipv4_repr.src_addr),
+        &IpAddress::Ipv4(ipv4_repr.dst_addr),
+        payload.len(),
+        |buf| buf.copy_from_slice(payload),
+        &checksum_caps,
+    );
+
+    Some(buffer)
 }
 
-fn socket_addr_to_endpoint(target: SocketAddr) -> smoltcp::wire::IpEndpoint {
-    match target {
-        SocketAddr::V4(v4) => smoltcp::wire::IpEndpoint::new(
-            smoltcp::wire::IpAddress::Ipv4((*v4.ip()).into()),
-            v4.port(),
-        ),
-        SocketAddr::V6(v6) => smoltcp::wire::IpEndpoint::new(
-            smoltcp::wire::IpAddress::Ipv6((*v6.ip()).into()),
-            v6.port(),
-        ),
-    }
+fn emit_udp_reply(
+    engine: &Mutex<StunnelEngine>,
+    remote_src: SocketAddr,
+    client_dst: SocketAddr,
+    payload: &[u8],
+) {
+    let Some(packet) = build_ipv4_udp_packet(remote_src, client_dst, payload) else {
+        warn!(
+            "Skipping non-IPv4 or oversized UDP reply from {} to {}",
+            remote_src, client_dst
+        );
+        return;
+    };
+
+    let engine = engine.lock().unwrap();
+    engine.emit_raw_packet(&packet);
 }
 
 pub async fn handle_udp_direct_session(
-    socket: UdpSocket,
-    src_endpoint: SocketAddr,
-    target_addr: SocketAddr,
+    engine: Arc<Mutex<StunnelEngine>>,
+    key: UdpSessionKey,
+    sender: mpsc::Sender<UdpDatagram>,
+    mut rx: mpsc::Receiver<UdpDatagram>,
 ) -> io::Result<()> {
+    let _guard = UdpSessionGuard::new(key, sender, Arc::clone(&engine));
     let outbound = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-    outbound.connect(target_addr).await?;
-
     let last_activity = Arc::new(TokioMutex::new(TokioInstant::now()));
 
     let last_activity_s = Arc::clone(&last_activity);
     let s_task = async {
-        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
-        loop {
-            let (n, addr) = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await?;
-            if addr == src_endpoint {
-                *last_activity_s.lock().await = TokioInstant::now();
-                outbound.send(&buf[..n]).await?;
-            }
+        while let Some(datagram) = rx.recv().await {
+            *last_activity_s.lock().await = TokioInstant::now();
+            outbound.send_to(&datagram.payload, datagram.target).await?;
         }
+        Ok(())
     };
 
     let last_activity_r = Arc::clone(&last_activity);
+    let client_src = key.src;
     let r_task = async {
         let mut buf = vec![0u8; UDP_BUFFER_SIZE];
         loop {
-            let n = outbound.recv(&mut buf).await?;
+            let (n, remote_src) = outbound.recv_from(&mut buf).await?;
             *last_activity_r.lock().await = TokioInstant::now();
-            std::future::poll_fn(|cx| socket.poll_send_to(cx, &buf[..n], target_addr)).await?;
+            emit_udp_reply(&engine, remote_src, client_src, &buf[..n]);
         }
     };
 
@@ -156,28 +177,33 @@ async fn idle_timeout(last_activity: Arc<TokioMutex<TokioInstant>>) -> io::Resul
 }
 
 pub async fn handle_udp_proxy_session(
-    socket: UdpSocket,
-    src_endpoint: SocketAddr,
+    engine: Arc<Mutex<StunnelEngine>>,
+    key: UdpSessionKey,
+    sender: mpsc::Sender<UdpDatagram>,
+    rx: mpsc::Receiver<UdpDatagram>,
     config: &AppConfig,
     conn_manager: &ConnectionManager,
 ) -> io::Result<()> {
+    let _guard = UdpSessionGuard::new(key, sender, Arc::clone(&engine));
+
     match config.tunnel_mode()? {
         TunnelMode::S2nQuic => {
             let handle = conn_manager.get_s2n_handle(config).await?;
             let tunnel = stunnel::tunnel::client::connect_udp_tunnel(handle).await?;
-            run_udp_forward(socket, src_endpoint, tunnel).await
+            run_udp_forward(engine, key.src, rx, tunnel).await
         }
         TunnelMode::TlsTcp => {
             let connector = conn_manager.get_tlstcp_connector(config).await?;
             let tunnel = stunnel::tunnel::client::connect_udp_tunnel(connector).await?;
-            run_udp_forward(socket, src_endpoint, tunnel).await
+            run_udp_forward(engine, key.src, rx, tunnel).await
         }
     }
 }
 
 async fn run_udp_forward<S, R>(
-    socket: UdpSocket,
+    engine: Arc<Mutex<StunnelEngine>>,
     src_endpoint: SocketAddr,
+    mut rx: mpsc::Receiver<UdpDatagram>,
     tunnel: Tunnel<S, R>,
 ) -> io::Result<()>
 where
@@ -189,23 +215,22 @@ where
 
     let last_activity_s = Arc::clone(&last_activity);
     let s_task = async {
-        let mut buf = vec![0u8; UDP_BUFFER_SIZE];
-        loop {
-            let (n, addr) = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await?;
-            if addr == src_endpoint {
-                *last_activity_s.lock().await = TokioInstant::now();
-                tun_send.send_datagram(&buf[..n], addr).await?;
-            }
+        while let Some(datagram) = rx.recv().await {
+            *last_activity_s.lock().await = TokioInstant::now();
+            tun_send
+                .send_datagram(&datagram.payload, datagram.target)
+                .await?;
         }
+        Ok(())
     };
 
     let last_activity_r = Arc::clone(&last_activity);
     let r_task = async {
         let mut buf = vec![0u8; UDP_BUFFER_SIZE];
         loop {
-            let (n, addr) = tun_recv.recv_datagram(&mut buf).await?;
+            let (n, remote_src) = tun_recv.recv_datagram(&mut buf).await?;
             *last_activity_r.lock().await = TokioInstant::now();
-            std::future::poll_fn(|cx| socket.poll_send_to(cx, &buf[..n], addr)).await?;
+            emit_udp_reply(&engine, remote_src, src_endpoint, &buf[..n]);
         }
     };
 
@@ -215,5 +240,41 @@ where
         res = s_task => res,
         res = r_task => res,
         res = timeout_task => res,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
+
+    use super::build_ipv4_udp_packet;
+
+    #[test]
+    fn build_ipv4_udp_packet_sets_addresses_and_valid_checksums() {
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 54321);
+        let payload = b"dns-response";
+
+        let raw = build_ipv4_udp_packet(remote, client, payload).unwrap();
+        let ip = Ipv4Packet::new_checked(&raw).unwrap();
+
+        assert!(ip.verify_checksum());
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        assert_eq!(ip.src_addr(), smoltcp::wire::Ipv4Address::new(8, 8, 8, 8));
+        assert_eq!(
+            ip.dst_addr(),
+            smoltcp::wire::Ipv4Address::new(198, 18, 0, 2)
+        );
+
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert!(udp.verify_checksum(
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr())
+        ));
+        assert_eq!(udp.src_port(), 53);
+        assert_eq!(udp.dst_port(), 54321);
+        assert_eq!(udp.payload(), payload);
     }
 }

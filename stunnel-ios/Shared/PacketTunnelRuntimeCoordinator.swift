@@ -1,4 +1,42 @@
 import Foundation
+import NetworkExtension
+
+enum TunnelNetworkSettingsBuilder {
+    static let tunnelLocalIP = "198.18.0.2"
+    static let tunnelSubnetMask = "255.255.255.0"
+    static let dnsServers = ["8.8.8.8", "1.1.1.1"]
+    static let mtu: NSNumber = 1500
+
+    static func makeSettings(for config: VPNConfig) throws -> NEPacketTunnelNetworkSettings {
+        let remoteIP = try config.parsedServerIP()
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteIP)
+
+        let ipv4Settings = NEIPv4Settings(
+            addresses: [tunnelLocalIP],
+            subnetMasks: [tunnelSubnetMask]
+        )
+        ipv4Settings.includedRoutes = [NEIPv4Route.default()]
+
+        var excludedRoutes: [NEIPv4Route] = [
+            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+        ]
+        if VPNConfig.isIPv4Address(remoteIP) {
+            excludedRoutes.append(
+                NEIPv4Route(destinationAddress: remoteIP, subnetMask: "255.255.255.255")
+            )
+        }
+        ipv4Settings.excludedRoutes = excludedRoutes
+
+        settings.ipv4Settings = ipv4Settings
+        settings.dnsSettings = NEDNSSettings(servers: dnsServers)
+        settings.mtu = mtu
+        return settings
+    }
+}
 
 typealias StunnelPacketCallback = @convention(c) (
     UnsafeMutableRawPointer?,

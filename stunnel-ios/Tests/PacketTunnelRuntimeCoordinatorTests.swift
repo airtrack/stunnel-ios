@@ -59,6 +59,26 @@ final class PacketTunnelRuntimeCoordinatorTests: XCTestCase {
         XCTAssertEqual(core.startCalls, 0)
     }
 
+    func testTunnelNetworkSettingsStripsPortAndExcludesServerAndPrivateRoutes() throws {
+        var config = sampleConfig()
+        config.serverAddr = "203.0.113.10:443"
+
+        let settings = try TunnelNetworkSettingsBuilder.makeSettings(for: config)
+
+        XCTAssertEqual(settings.tunnelRemoteAddress, "203.0.113.10")
+        XCTAssertEqual(settings.ipv4Settings?.addresses, ["198.18.0.2"])
+        XCTAssertEqual(settings.ipv4Settings?.subnetMasks, ["255.255.255.0"])
+
+        let excluded = settings.ipv4Settings?.excludedRoutes ?? []
+        let pairs = excluded.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }
+        XCTAssertTrue(pairs.contains("203.0.113.10/255.255.255.255"))
+        XCTAssertTrue(pairs.contains("10.0.0.0/255.0.0.0"))
+        XCTAssertTrue(pairs.contains("127.0.0.0/255.0.0.0"))
+        XCTAssertTrue(pairs.contains("169.254.0.0/255.255.0.0"))
+        XCTAssertTrue(pairs.contains("172.16.0.0/255.240.0.0"))
+        XCTAssertTrue(pairs.contains("192.168.0.0/255.255.0.0"))
+    }
+
     private func sampleConfig() -> VPNConfig {
         VPNConfig(
             mode: "s2n-quic",

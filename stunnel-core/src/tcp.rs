@@ -76,7 +76,12 @@ impl AsyncWrite for TcpStream {
 
         if socket.can_send() {
             match socket.send_slice(buf) {
-                Ok(n) => Poll::Ready(Ok(n)),
+                Ok(n) => {
+                    if n > 0 {
+                        engine.notify_poll();
+                    }
+                    Poll::Ready(Ok(n))
+                }
                 Err(error) => Poll::Ready(Err(io::Error::other(error))),
             }
         } else {
@@ -96,6 +101,8 @@ impl AsyncWrite for TcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let engine = self.engine.lock().unwrap();
+        engine.notify_poll();
         Poll::Ready(Ok(()))
     }
 
@@ -103,6 +110,7 @@ impl AsyncWrite for TcpStream {
         let mut engine = self.engine.lock().unwrap();
         let socket = engine.sockets.get_mut::<TcpSocket>(self.handle);
         socket.close();
+        engine.notify_poll();
         Poll::Ready(Ok(()))
     }
 }

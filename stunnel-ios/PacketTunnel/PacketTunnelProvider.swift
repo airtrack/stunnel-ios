@@ -58,19 +58,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         os_log(.info, "stunnel-ios: Config loaded successfully for mode: %{public}@", config.mode)
 
         // 3. Configure the tunnel
-        let tunnelNetworkSettings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: config.serverAddr)
-        
-        let ipv4Settings = NEIPv4Settings(addresses: ["192.168.1.2"], subnetMasks: ["255.255.255.0"])
-        ipv4Settings.includedRoutes = [NEIPv4Route.default()]
-        tunnelNetworkSettings.ipv4Settings = ipv4Settings
-        
-        tunnelNetworkSettings.dnsSettings = NEDNSSettings(servers: ["8.8.8.8", "1.1.1.1"])
-        tunnelNetworkSettings.mtu = 1500
+        let tunnelNetworkSettings: NEPacketTunnelNetworkSettings
+        do {
+            tunnelNetworkSettings = try TunnelNetworkSettingsBuilder.makeSettings(for: config)
+        } catch {
+            stopCoreRuntime()
+            os_log(.error, "stunnel-ios: Invalid tunnel network settings: %{public}@", error.localizedDescription)
+            completionHandler(error)
+            return
+        }
 
         os_log(.info, "stunnel-ios: Setting tunnel network settings...")
-        setTunnelNetworkSettings(tunnelNetworkSettings) { error in
+        setTunnelNetworkSettings(tunnelNetworkSettings) { [weak self] error in
+            guard let self = self else {
+                completionHandler(error)
+                return
+            }
             if let error = error {
                 os_log(.error, "stunnel-ios: Failed to set tunnel network settings: %{public}@", error.localizedDescription)
+                self.stopCoreRuntime()
                 completionHandler(error)
                 return
             }

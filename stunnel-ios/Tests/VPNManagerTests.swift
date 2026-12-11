@@ -47,6 +47,28 @@ final class VPNManagerTests: XCTestCase {
         XCTAssertEqual(vpnManager.lastErrorMessage, "Failed to load manager: load failed")
     }
 
+    func testCanConnectAllowsDisconnectedAndInvalidInitialState() {
+        let store = FakeTunnelProviderStore()
+        let manager = FakeTunnelProviderManager()
+        manager.connectionStatus = .invalid
+        store.loadedManagers = [manager]
+
+        let vpnManager = VPNManager(store: store, configSaver: { _ in })
+
+        XCTAssertEqual(vpnManager.status, .invalid)
+        XCTAssertTrue(vpnManager.canConnect)
+        XCTAssertFalse(vpnManager.isTransitioning)
+
+        vpnManager.status = .disconnected
+        XCTAssertTrue(vpnManager.canConnect)
+
+        vpnManager.status = .connected
+        XCTAssertFalse(vpnManager.canConnect)
+
+        vpnManager.status = .disconnecting
+        XCTAssertTrue(vpnManager.isTransitioning)
+    }
+
     private func sampleConfig() -> VPNConfig {
         VPNConfig(
             mode: "s2n-quic",

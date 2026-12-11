@@ -8,6 +8,14 @@ class VPNManager: ObservableObject {
     @Published var status: NEVPNStatus = .disconnected
     @Published var isEnabled: Bool = false
     @Published var lastErrorMessage: String?
+
+    var canConnect: Bool {
+        status == .disconnected || status == .invalid
+    }
+
+    var isTransitioning: Bool {
+        status == .connecting || status == .reasserting || status == .disconnecting
+    }
     
     private let store: TunnelProviderManagingStore
     private var tunnelManager: TunnelProviderManaging?

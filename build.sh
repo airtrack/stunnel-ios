@@ -35,13 +35,14 @@ echo "------------------------------------------------"
 
 # 1. Build Stunnel Core
 echo "📦 Building Stunnel core library..."
+export IPHONEOS_DEPLOYMENT_TARGET=18.0
 cd $RUST_CORE_DIR
 
 echo "  -> Target: aarch64-apple-ios-sim (Simulator)"
 cargo build --target aarch64-apple-ios-sim $CARGO_FLAG
 
 echo "  -> Target: aarch64-apple-ios (Device)"
-cargo build --target aarch64-apple-ios $CARGO_FLAG || echo "⚠️  Warning: Device build failed. Simulator build should still work."
+cargo build --target aarch64-apple-ios $CARGO_FLAG
 
 cd ..
 

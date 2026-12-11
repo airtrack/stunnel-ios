@@ -53,6 +53,28 @@ final class VPNConfigTests: XCTestCase {
         }
     }
 
+    func testParsedServerIPExtractsIPv4AndIPv6WithoutPort() throws {
+        var config = sampleConfig()
+        config.serverAddr = "203.0.113.10:443"
+        XCTAssertEqual(try config.parsedServerIP(), "203.0.113.10")
+
+        config.serverAddr = "[2001:db8::1]:8443"
+        XCTAssertEqual(try config.parsedServerIP(), "2001:db8::1")
+    }
+
+    func testParsedServerIPRejectsMissingPortOrNonIPHost() {
+        for invalid in ["203.0.113.10", "example.com:443", "203.0.113.10:0", "203.0.113.10:99999", ""] {
+            var config = sampleConfig()
+            config.serverAddr = invalid
+
+            XCTAssertThrowsError(try config.parsedServerIP(), "Expected failure for \(invalid)") { error in
+                guard case VPNConfigError.invalidServerAddress = error else {
+                    return XCTFail("Expected invalidServerAddress for \(invalid), got \(error)")
+                }
+            }
+        }
+    }
+
     private func sampleConfig() -> VPNConfig {
         VPNConfig(
             mode: "s2n-quic",

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct VPNConfig: Codable {
@@ -9,6 +10,53 @@ struct VPNConfig: Codable {
     
     static let sharedSuiteName = "group.me.airtrack.stunnel"
     static let configKey = "vpn_configuration"
+
+    func parsedServerIP() throws -> String {
+        let trimmed = serverAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host: String
+        let portString: Substring
+
+        if trimmed.hasPrefix("[") {
+            guard let closingBracket = trimmed.firstIndex(of: "]") else {
+                throw VPNConfigError.invalidServerAddress(serverAddr)
+            }
+            let afterBracket = trimmed.index(after: closingBracket)
+            guard afterBracket < trimmed.endIndex, trimmed[afterBracket] == ":" else {
+                throw VPNConfigError.invalidServerAddress(serverAddr)
+            }
+            host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closingBracket])
+            portString = trimmed[trimmed.index(after: afterBracket)...]
+            guard Self.isIPv6Address(host) else {
+                throw VPNConfigError.invalidServerAddress(serverAddr)
+            }
+        } else {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2 else {
+                throw VPNConfigError.invalidServerAddress(serverAddr)
+            }
+            host = String(parts[0])
+            portString = parts[1]
+            guard Self.isIPv4Address(host) else {
+                throw VPNConfigError.invalidServerAddress(serverAddr)
+            }
+        }
+
+        guard let port = UInt16(portString), port > 0 else {
+            throw VPNConfigError.invalidServerAddress(serverAddr)
+        }
+
+        return host
+    }
+
+    static func isIPv4Address(_ address: String) -> Bool {
+        var addr = in_addr()
+        return address.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    static func isIPv6Address(_ address: String) -> Bool {
+        var addr = in6_addr()
+        return address.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
 
     func save() throws {
         try save(defaults: UserDefaults(suiteName: VPNConfig.sharedSuiteName))
@@ -57,6 +105,7 @@ enum VPNConfigError: LocalizedError {
     case certWriteFailed(Error)
     case keyWriteFailed(Error)
     case runtimeJSONEncodingFailed
+    case invalidServerAddress(String)
 
     var errorDescription: String? {
         switch self {
@@ -70,6 +119,8 @@ enum VPNConfigError: LocalizedError {
             return "Failed to write client key: \(error.localizedDescription)"
         case .runtimeJSONEncodingFailed:
             return "Failed to encode runtime stunnel configuration"
+        case .invalidServerAddress(let address):
+            return "Invalid server address '\(address)': expected IP:Port"
         }
     }
 }
